@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import inkcraft as P
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "inference"))
@@ -125,7 +126,7 @@ def publish(checkpoint, out, hidden=False, keep=(), seed=0):
 
 
 def main():
-    p = argparse.ArgumentParser(description="pack a checkpoint into the small file inference/pen.py runs: 3 to 8 bits for each matrix, fewer where "
+    p = argparse.ArgumentParser(description="pack a checkpoint into the small file inference/engine.py runs: 3 to 8 bits for each matrix, fewer where "
                                             "rounding it moves the held-out loss least, to an average of --bits")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--out", default="hand.npz")

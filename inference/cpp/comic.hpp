@@ -208,8 +208,7 @@ inline std::vector<float> get_writer_vec(const InkCraft& model, const std::strin
         std::copy(style.begin(), style.begin() + model.C, vec.begin());
     } else {
         int idx = model.writer_index(writer);
-        const float* p = model.writer_emb.data.data() + static_cast<size_t>(idx) * model.C;
-        std::copy(p, p + model.C, vec.begin());
+        model.writer_emb.copy_row(idx, vec.data());
     }
     return vec;
 }
@@ -303,7 +302,7 @@ inline std::vector<std::string> render_speech_bubble(
     return elems;
 }
 
-inline void compose_comic(const minijson::Value& script, const std::string& out_path) {
+inline void compose_comic(const minijson::Value& script, const std::string& out_path, const std::string& siglip_override = "") {
     int cols = script.has("cols") ? script.get("cols").as_int(2) : 2;
     double pw = script.has("panel_width") ? script.get("panel_width").as_double(360.0) : 360.0;
     double ph = script.has("panel_height") ? script.get("panel_height").as_double(280.0) : 280.0;
@@ -314,11 +313,16 @@ inline void compose_comic(const minijson::Value& script, const std::string& out_
 
     std::string hand_model = script.has("hand_model") ? script.get("hand_model").as_string("hand.npz") : "hand.npz";
     std::string sketch_model = script.has("sketch_model") ? script.get("sketch_model").as_string("sketch.npz") : "sketch.npz";
+    std::string siglip_model = !siglip_override.empty() ? siglip_override
+                                                         : (script.has("siglip_model") ? script.get("siglip_model").as_string("siglip-text.npz") : "siglip-text.npz");
 
     InkCraft hand_model_obj(hand_model);
     std::unique_ptr<InkCraft> sketch_model_obj;
     auto get_sketch = [&]() -> InkCraft& {
-        if (!sketch_model_obj) sketch_model_obj = std::make_unique<InkCraft>(sketch_model);
+        if (!sketch_model_obj) {
+            sketch_model_obj = std::make_unique<InkCraft>(sketch_model);
+            sketch_model_obj->set_siglip_path(siglip_model);
+        }
         return *sketch_model_obj;
     };
 

@@ -1,4 +1,8 @@
+#include "fetch.hpp"
+#include "json.hpp"
 #include "npz.hpp"
+#include "ops.hpp"
+#include "siglip.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,11 +13,14 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace inkcraft {
@@ -52,12 +59,6 @@ struct StyledStroke {
     int color = 0;  // 0..11 index into V2_COLORS
 };
 
-struct Weight {
-    std::vector<float> data;
-    int rows = 0;
-    int cols = 0;
-};
-
 struct LayerWeights {
     Weight attn_q, attn_kv, attn_proj;
     std::vector<float> attn_q_norm, attn_k_norm;
@@ -66,10 +67,10 @@ struct LayerWeights {
     Weight fc, fc_out;
 };
 
-// Minimal JSON value extractor for flat meta object
 struct Meta {
     int format = 1;
     int vector = 0;
+    std::string vectors;
     int n_layer = 0;
     int n_head = 0;
     int bands = 0;
@@ -83,39 +84,28 @@ struct Meta {
     double hint = 0.0;
 
     static Meta parse(const std::string& json) {
+        auto root = minijson::parse(json);
         Meta m;
-        auto find_val = [&](const std::string& key, std::string& out) -> bool {
-            std::string pat = "\"" + key + "\"";
-            size_t p = json.find(pat);
-            if (p == std::string::npos) return false;
-            size_t colon = json.find(':', p + pat.size());
-            if (colon == std::string::npos) return false;
-            size_t s = json.find_first_not_of(" \t\r\n", colon + 1);
-            if (s == std::string::npos) return false;
-            if (json[s] == '"') {
-                size_t e = json.find('"', s + 1);
-                out = json.substr(s + 1, e - s - 1);
-            } else {
-                size_t e = json.find_first_of(",}", s);
-                out = json.substr(s, e - s);
-                while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
-            }
-            return true;
-        };
-        std::string v;
-        if (find_val("format", v)) m.format = std::stoi(v);
-        if (find_val("vector", v)) m.vector = std::stoi(v);
-        if (find_val("n_layer", v)) m.n_layer = std::stoi(v);
-        if (find_val("n_head", v)) m.n_head = std::stoi(v);
-        if (find_val("bands", v)) m.bands = std::stoi(v);
-        if (find_val("block_size", v)) m.block_size = std::stoi(v);
-        if (find_val("pen_rotary", v)) m.pen_rotary = (v == "true" || v == "1");
-        if (find_val("grid", v)) m.grid = std::stod(v);
-        if (find_val("max_text_length", v)) m.max_text_length = std::stoi(v);
-        if (find_val("text_end", v)) m.text_end = (v == "true" || v == "1");
-        if (find_val("max_seq_length", v)) m.max_seq_length = std::stoi(v);
-        if (find_val("label_drop", v)) m.label_drop = std::stod(v);
-        if (find_val("hint", v)) m.hint = std::stod(v);
+        if (root.has("format")) m.format = root.get("format").as_int(1);
+        if (root.has("vector")) m.vector = root.get("vector").as_int(0);
+        if (root.has("vectors")) m.vectors = root.get("vectors").as_string("");
+        if (root.has("n_layer")) m.n_layer = root.get("n_layer").as_int(0);
+        if (root.has("n_head")) m.n_head = root.get("n_head").as_int(0);
+        if (root.has("bands")) m.bands = root.get("bands").as_int(0);
+        if (root.has("block_size")) m.block_size = root.get("block_size").as_int(0);
+        if (root.has("pen_rotary")) {
+            const auto& v = root.get("pen_rotary");
+            m.pen_rotary = v.is_bool() ? v.as_bool() : (v.as_int(0) != 0);
+        }
+        if (root.has("grid")) m.grid = root.get("grid").as_double(0.0125);
+        if (root.has("max_text_length")) m.max_text_length = root.get("max_text_length").as_int(0);
+        if (root.has("text_end")) {
+            const auto& v = root.get("text_end");
+            m.text_end = v.is_bool() ? v.as_bool() : (v.as_int(0) != 0);
+        }
+        if (root.has("max_seq_length")) m.max_seq_length = root.get("max_seq_length").as_int(0);
+        if (root.has("label_drop")) m.label_drop = root.get("label_drop").as_double(0.0);
+        if (root.has("hint")) m.hint = root.get("hint").as_double(0.0);
         return m;
     }
 };
@@ -125,56 +115,6 @@ inline void rms_norm(const float* x, float* out, int dim) {
     for (int i = 0; i < dim; ++i) ss += x[i] * x[i];
     float inv = 1.0f / std::sqrt(ss / static_cast<float>(dim) + EPS);
     for (int i = 0; i < dim; ++i) out[i] = x[i] * inv;
-}
-
-inline void matvec(const Weight& W, const float* x, float* out) {
-    const int R = W.rows;
-    const int C = W.cols;
-    const float* w = W.data.data();
-    for (int r = 0; r < R; ++r) {
-        const float* wr = w + static_cast<size_t>(r) * C;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-        int c = 0;
-        for (; c + 8 <= C; c += 8) {
-            s0 += wr[c] * x[c];
-            s1 += wr[c + 1] * x[c + 1];
-            s2 += wr[c + 2] * x[c + 2];
-            s3 += wr[c + 3] * x[c + 3];
-            s4 += wr[c + 4] * x[c + 4];
-            s5 += wr[c + 5] * x[c + 5];
-            s6 += wr[c + 6] * x[c + 6];
-            s7 += wr[c + 7] * x[c + 7];
-        }
-        float sum = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
-        for (; c < C; ++c) sum += wr[c] * x[c];
-        out[r] = sum;
-    }
-}
-
-inline void matvec_add(const Weight& W, const float* x, float* out) {
-    const int R = W.rows;
-    const int C = W.cols;
-    const float* w = W.data.data();
-    for (int r = 0; r < R; ++r) {
-        const float* wr = w + static_cast<size_t>(r) * C;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-        int c = 0;
-        for (; c + 8 <= C; c += 8) {
-            s0 += wr[c] * x[c];
-            s1 += wr[c + 1] * x[c + 1];
-            s2 += wr[c + 2] * x[c + 2];
-            s3 += wr[c + 3] * x[c + 3];
-            s4 += wr[c + 4] * x[c + 4];
-            s5 += wr[c + 5] * x[c + 5];
-            s6 += wr[c + 6] * x[c + 6];
-            s7 += wr[c + 7] * x[c + 7];
-        }
-        float sum = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
-        for (; c < C; ++c) sum += wr[c] * x[c];
-        out[r] += sum;
-    }
 }
 
 // Curve smoothing / vectorization helpers (matching inference/pen.py)
@@ -202,9 +142,9 @@ inline std::vector<int> corners(const std::vector<Point2>& s, double tol) {
             }
             double ex = px - t * dx;
             double ey = py - t * dy;
-            double far = std::sqrt(ex * ex + ey * ey);
-            if (far > max_far) {
-                max_far = far;
+            double dist = std::sqrt(ex * ex + ey * ey);
+            if (dist > max_far) {
+                max_far = dist;
                 best_k = idx - (i + 1);
             }
         }
@@ -394,7 +334,39 @@ public:
     std::vector<float> cos_table, sin_table;
     std::vector<float> freq, seq_freq, pen_freq;
 
-    explicit InkCraft(const std::string& npz_path) {
+    std::string model_dir;
+    mutable std::string siglip_path = "siglip-text.npz";
+    mutable std::mutex siglip_mtx;
+    mutable std::shared_ptr<SiglipTextEncoder> siglip_encoder;
+    mutable std::unordered_map<std::string, std::vector<float>> vec_cache;
+
+    void set_siglip_path(const std::string& p) const {
+        if (!p.empty()) siglip_path = p;
+    }
+
+    const std::vector<float>& encode_text_vector(const std::string& text) const {
+        std::lock_guard<std::mutex> lk(siglip_mtx);
+        auto it = vec_cache.find(text);
+        if (it != vec_cache.end()) return it->second;
+        if (!siglip_encoder) {
+            std::string chosen = siglip_path;
+            if (!std::filesystem::exists(chosen) && !model_dir.empty()) {
+                auto sibling = (std::filesystem::path(model_dir) / chosen).string();
+                if (std::filesystem::exists(sibling)) chosen = sibling;
+            }
+            siglip_encoder = std::make_shared<SiglipTextEncoder>(chosen);
+        }
+        if (meta.vector > 0 && siglip_encoder->output_dim() != meta.vector) {
+            throw std::runtime_error("Model expects vector width " + std::to_string(meta.vector) +
+                                     " but SigLIP outputs " + std::to_string(siglip_encoder->output_dim()));
+        }
+        auto vec = siglip_encoder->encode(text);
+        return vec_cache.emplace(text, std::move(vec)).first->second;
+    }
+
+    explicit InkCraft(const std::string& raw_npz_path) {
+        std::string npz_path = fetch_util::resolve_model_path(raw_npz_path);
+        model_dir = std::filesystem::path(npz_path).parent_path().string();
         auto z = npz::load_npz(npz_path);
 
         auto meta_strs = z.at("meta").as_strings();
@@ -437,32 +409,10 @@ public:
         }
 
         auto load_w = [&](const std::string& name) -> Weight {
-            const auto& arr = z.at(name);
-            Weight W;
-            W.data = arr.as_float32();
-            if (arr.shape.size() == 2) {
-                W.rows = static_cast<int>(arr.shape[0]);
-                W.cols = static_cast<int>(arr.shape[1]);
-            } else if (arr.shape.size() == 1) {
-                W.rows = 1;
-                W.cols = static_cast<int>(arr.shape[0]);
-            }
-            auto it = z.find(name + ".scale");
-            if (it != z.end()) {
-                auto sc = it->second.as_float32();
-                if (sc.size() == static_cast<size_t>(W.rows)) {
-                    for (int r = 0; r < W.rows; ++r) {
-                        float s = sc[r];
-                        for (int c = 0; c < W.cols; ++c) {
-                            W.data[static_cast<size_t>(r) * W.cols + c] *= s;
-                        }
-                    }
-                } else if (sc.size() == 1) {
-                    float s = sc[0];
-                    for (float& v : W.data) v *= s;
-                }
-            }
-            return W;
+            return Weight::from_npz(z, name);
+        };
+        auto load_vec = [&](const std::string& name) -> std::vector<float> {
+            return Weight::from_npz(z, name).data;
         };
 
         tok_emb = load_w("tok_emb.weight");
@@ -492,13 +442,13 @@ public:
             layers[i].attn_q = load_w(p + "attn.q.weight");
             layers[i].attn_kv = load_w(p + "attn.kv.weight");
             layers[i].attn_proj = load_w(p + "attn.proj.weight");
-            layers[i].attn_q_norm = load_w(p + "attn.q_norm.weight").data;
-            layers[i].attn_k_norm = load_w(p + "attn.k_norm.weight").data;
+            layers[i].attn_q_norm = load_vec(p + "attn.q_norm.weight");
+            layers[i].attn_k_norm = load_vec(p + "attn.k_norm.weight");
             layers[i].cross_q = load_w(p + "cross_attn.q.weight");
             layers[i].cross_kv = load_w(p + "cross_attn.kv.weight");
             layers[i].cross_proj = load_w(p + "cross_attn.proj.weight");
-            layers[i].cross_q_norm = load_w(p + "cross_attn.q_norm.weight").data;
-            layers[i].cross_k_norm = load_w(p + "cross_attn.k_norm.weight").data;
+            layers[i].cross_q_norm = load_vec(p + "cross_attn.q_norm.weight");
+            layers[i].cross_k_norm = load_vec(p + "cross_attn.k_norm.weight");
             layers[i].fc = load_w(p + "fc.weight");
             layers[i].fc_out = load_w(p + "fc_out.weight");
         }
@@ -539,9 +489,8 @@ public:
         throw std::runtime_error("Unknown writer/source: '" + name + "'");
     }
 
-    void attend(const float* q, const float* K, const float* V, int T_kv, int kv_stride, float* out) const {
+    void attend(const float* q, const float* K, const float* V, int T_kv, int kv_stride, float* out, float* scores) const {
         float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        std::vector<float> scores(T_kv);
         for (int h = 0; h < H; ++h) {
             const float* qh = q + h * hd;
             const float* Kh = K + static_cast<size_t>(h) * kv_stride * hd;
@@ -635,8 +584,9 @@ public:
         if (guidance != 1.0 && meta.label_drop == 0.0) {
             throw std::runtime_error("guidance != 1 requires a model trained with label_drop");
         }
-        if (meta.vector > 0 && !text.empty() && external_text_vec == nullptr) {
-            throw std::runtime_error("Vector-conditioned (draw) model requires pre-encoded text vector");
+        const std::vector<float>* resolved_text_vec = external_text_vec;
+        if (meta.vector > 0 && !text.empty() && resolved_text_vec == nullptr) {
+            resolved_text_vec = &encode_text_vector(text);
         }
 
         // Hints
@@ -674,15 +624,26 @@ public:
             T_c += 1;
 
             if (meta.vector > 0) {
-                if (use_ext_vec && external_text_vec && !external_text_vec->empty()) {
-                    std::vector<float> proj(ctx_proj.rows);
-                    matvec(ctx_proj, external_text_vec->data(), proj.data());
-                    for (int i = 0; i < ctx_proj.rows; ++i) proj[i] += ctx_slot.data[i];
-                    for (int slot = 0; slot < 4; ++slot) {
-                        std::vector<float> r(C);
-                        rms_norm(proj.data() + slot * C, r.data(), C);
-                        c_rows.insert(c_rows.end(), r.begin(), r.end());
-                        T_c++;
+                if (use_ext_vec && resolved_text_vec && !resolved_text_vec->empty()) {
+                    bool any_nonzero = false;
+                    for (float v : *resolved_text_vec) {
+                        if (v != 0.0f) {
+                            any_nonzero = true;
+                            break;
+                        }
+                    }
+                    if (any_nonzero) {
+                        std::vector<float> proj(ctx_proj.rows);
+                        matvec(ctx_proj, resolved_text_vec->data(), proj.data());
+                        std::vector<float> slot_bias(ctx_slot.cols);
+                        ctx_slot.copy_row(0, slot_bias.data());
+                        for (int i = 0; i < ctx_proj.rows; ++i) proj[i] += slot_bias[static_cast<size_t>(i)];
+                        for (int slot = 0; slot < 4; ++slot) {
+                            std::vector<float> r(C);
+                            rms_norm(proj.data() + slot * C, r.data(), C);
+                            c_rows.insert(c_rows.end(), r.begin(), r.end());
+                            T_c++;
+                        }
                     }
                 }
                 if (!hints.empty()) {
@@ -713,10 +674,10 @@ public:
                     at.push_back(pos);
                     ids.push_back(id);
                 }
+                std::vector<float> ce(C), pe(C), sum(C), r(C);
                 for (size_t i = 0; i < ids.size(); ++i) {
-                    std::vector<float> sum(C), r(C);
-                    const float* ce = ctx_emb.data.data() + static_cast<size_t>(ids[i]) * C;
-                    const float* pe = ctx_pos_emb.data.data() + static_cast<size_t>(at[i]) * C;
+                    ctx_emb.copy_row(ids[i], ce.data());
+                    ctx_pos_emb.copy_row(at[i], pe.data());
                     for (int d = 0; d < C; ++d) sum[d] = ce[d] + pe[d];
                     rms_norm(sum.data(), r.data(), C);
                     c_rows.insert(c_rows.end(), r.begin(), r.end());
@@ -768,6 +729,7 @@ public:
         std::vector<float> x0(C), x(S * C), a(C), q(C), k(C), kv(2 * C), attn_out(C), proj_out(C);
         std::vector<float> fc_buf(layers[0].fc.rows);
         std::vector<float> pos_feats(4 * meta.bands);
+        std::vector<float> scores_buf(static_cast<size_t>(std::max(n, 64)));
         std::vector<float> logits(S * vocab_size);
         std::vector<float> mixed(vocab_size);
 
@@ -777,8 +739,7 @@ public:
             pen_y += deltas[tok].second;
 
             // x0 = rms(tok_emb[tok] + pen_pos_proj @ [sin, cos])
-            const float* te = tok_emb.data.data() + static_cast<size_t>(tok) * C;
-            std::copy(te, te + C, x0.begin());
+            tok_emb.copy_row(tok, x0.data());
             if (meta.bands > 0) {
                 for (int b = 0; b < meta.bands; ++b) {
                     pos_feats[b] = std::sin(static_cast<float>(pen_x) * freq[b]);
@@ -828,7 +789,7 @@ public:
                         std::copy(kv.data() + C + h * hd, kv.data() + C + (h + 1) * hd, vt);
                     }
 
-                    attend(q.data(), Ks, Vs, t + 1, n, attn_out.data());
+                    attend(q.data(), Ks, Vs, t + 1, n, attn_out.data(), scores_buf.data());
                     matvec(L.attn_proj, attn_out.data(), proj_out.data());
                     for (int d = 0; d < C; ++d) xs_ptr[d] += proj_out[d];
 
@@ -842,7 +803,8 @@ public:
                         }
                     }
                     const auto& cl = cross[s][l];
-                    attend(q.data(), cl.K.data(), cl.V.data(), cl.T_c, cl.T_c, attn_out.data());
+                    if (static_cast<int>(scores_buf.size()) < cl.T_c) scores_buf.resize(cl.T_c);
+                    attend(q.data(), cl.K.data(), cl.V.data(), cl.T_c, cl.T_c, attn_out.data(), scores_buf.data());
                     matvec(L.cross_proj, attn_out.data(), proj_out.data());
                     for (int d = 0; d < C; ++d) xs_ptr[d] += proj_out[d];
 
@@ -1456,41 +1418,170 @@ INKCRAFT_API int ink_raw(
 
 #include "comic.hpp"
 
+static std::vector<std::string> get_cli_args(int argc, char** argv) {
+#ifdef _WIN32
+    const wchar_t* wcmd = GetCommandLineW();
+    if (wcmd && *wcmd) {
+        std::vector<std::wstring> wargs;
+        size_t i = 0;
+        // Parse argv[0] without backslash escaping per Win32 convention
+        while (wcmd[i] == L' ' || wcmd[i] == L'\t') ++i;
+        if (wcmd[i]) {
+            std::wstring cur;
+            bool in_q = false;
+            while (wcmd[i] && (in_q || (wcmd[i] != L' ' && wcmd[i] != L'\t'))) {
+                if (wcmd[i] == L'"') in_q = !in_q;
+                else cur.push_back(wcmd[i]);
+                ++i;
+            }
+            wargs.push_back(std::move(cur));
+        }
+        // Parse argv[1..] with Win32 CommandLineToArgvW backslash+quote rules
+        while (wcmd[i]) {
+            while (wcmd[i] == L' ' || wcmd[i] == L'\t') ++i;
+            if (!wcmd[i]) break;
+            std::wstring cur;
+            bool in_q = false;
+            while (wcmd[i]) {
+                if (!in_q && (wcmd[i] == L' ' || wcmd[i] == L'\t')) break;
+                if (wcmd[i] == L'\\') {
+                    size_t n_bs = 0;
+                    while (wcmd[i + n_bs] == L'\\') ++n_bs;
+                    if (wcmd[i + n_bs] == L'"') {
+                        cur.append(n_bs / 2, L'\\');
+                        if (n_bs & 1u) {
+                            cur.push_back(L'"');
+                            i += n_bs + 1;
+                        } else {
+                            if (in_q && wcmd[i + n_bs + 1] == L'"') {
+                                cur.push_back(L'"');
+                                i += n_bs + 2;
+                            } else {
+                                in_q = !in_q;
+                                i += n_bs + 1;
+                            }
+                        }
+                    } else {
+                        cur.append(n_bs, L'\\');
+                        i += n_bs;
+                    }
+                } else if (wcmd[i] == L'"') {
+                    if (in_q && wcmd[i + 1] == L'"') {
+                        cur.push_back(L'"');
+                        i += 2;
+                    } else {
+                        in_q = !in_q;
+                        ++i;
+                    }
+                } else {
+                    cur.push_back(wcmd[i++]);
+                }
+            }
+            wargs.push_back(std::move(cur));
+        }
+        std::vector<std::string> out;
+        out.reserve(wargs.size());
+        for (const auto& ws : wargs) {
+            if (ws.empty()) {
+                out.emplace_back();
+                continue;
+            }
+            int len = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+            std::string u8(static_cast<size_t>(std::max(len, 0)), '\0');
+            if (len > 0) WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), u8.data(), len, nullptr, nullptr);
+            out.push_back(std::move(u8));
+        }
+        return out;
+    }
+#endif
+    std::vector<std::string> out;
+    out.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i]);
+    return out;
+}
+
 int main(int argc, char** argv) {
     try {
-        if (argc < 2) {
+        auto args = get_cli_args(argc, argv);
+        int nargs = static_cast<int>(args.size());
+        if (nargs < 2) {
             std::cerr << "Usage:\n"
-                      << "  inkcraft write \"text\" [--model hand.npz] [--writer name|me.npy] [--temperature 0] [--top_k 0] [--seed 0] [--writers] [--out out/hand.svg]\n"
-                      << "  inkcraft draw  \"a|b\"  [--model sketch.npz] [--n 6] [--source name] [--text_vec vec.npy] [--temperature 0.6] [--guidance 2.0] [--ink X] [--strokes N] [--sources] [--out out/sketch.svg]\n"
-                      << "  inkcraft comic script.json [--out out/comic.svg]\n"
-                      << "  inkcraft raw   \"text\" [--model hand.npz] [--writer name] [--guidance 1.0]\n";
+                      << "  inkcraft write  \"text\" [--model hand.npz] [--writer name|me.npy] [--temperature 0] [--top_k 0] [--seed 0] [--writers] [--out out/hand.svg]\n"
+                      << "  inkcraft draw   \"a|b\"  [--model sketch.npz] [--siglip siglip-text.npz] [--n 6] [--source name] [--text_vec vec.npy] [--temperature 0.6] [--guidance 2.0] [--ink X] [--strokes N] [--sources] [--out out/sketch.svg]\n"
+                      << "  inkcraft comic  script.json [--siglip siglip-text.npz] [--out out/comic.svg]\n"
+                      << "  inkcraft encode \"text\" [--model siglip-text.npz] [--out out/vec.npy]\n"
+                      << "  inkcraft raw    \"text\" [--model hand.npz] [--siglip siglip-text.npz] [--writer name] [--guidance 1.0]\n";
             return 1;
         }
-        std::string cmd = argv[1];
+        const std::string& cmd = args[1];
         if (cmd == "comic") {
             std::string script_path;
+            std::string siglip_override;
             std::string out_path = "out/comic.svg";
-            for (int i = 2; i < argc; ++i) {
-                std::string arg = argv[i];
-                if (arg == "--out") {
-                    if (i + 1 >= argc) throw std::runtime_error("Missing value for --out");
-                    out_path = argv[++i];
-                } else if (script_path.empty() && arg.rfind("--", 0) != 0) {
-                    script_path = arg;
-                } else {
-                    throw std::runtime_error("Unknown argument: " + arg);
-                }
+            for (int i = 2; i < nargs; ++i) {
+                const std::string& arg = args[i];
+                auto next = [&]() -> std::string {
+                    if (i + 1 >= nargs) throw std::runtime_error("Missing value for " + arg);
+                    return args[++i];
+                };
+                if (arg == "--out") out_path = next();
+                else if (arg == "--siglip") siglip_override = next();
+                else if (script_path.empty() && arg.rfind("--", 0) != 0) script_path = arg;
+                else throw std::runtime_error("Unknown argument: " + arg);
             }
             if (script_path.empty()) throw std::runtime_error("Missing comic JSON script path");
             auto t0 = std::chrono::steady_clock::now();
             auto script = minijson::load_file(script_path);
-            inkcraft::compose_comic(script, out_path);
+            inkcraft::compose_comic(script, out_path, siglip_override);
             double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::cout << "Composed comic in " << std::fixed << std::setprecision(3) << secs << "s -> " << out_path << "\n";
             return 0;
         }
+        if (cmd == "encode") {
+            std::string text = "cat";
+            std::string siglip_model = "siglip-text.npz";
+            std::string out_path = "out/vec.npy";
+            bool text_set = false;
+            for (int i = 2; i < nargs; ++i) {
+                const std::string& arg = args[i];
+                auto next = [&]() -> std::string {
+                    if (i + 1 >= nargs) throw std::runtime_error("Missing value for " + arg);
+                    return args[++i];
+                };
+                if (arg == "--model") siglip_model = next();
+                else if (arg == "--out") out_path = next();
+                else if (!text_set && arg.rfind("--", 0) != 0) {
+                    text = arg;
+                    text_set = true;
+                } else {
+                    throw std::runtime_error("Unknown argument: " + arg);
+                }
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            inkcraft::SiglipTextEncoder enc(siglip_model);
+            auto vec = enc.encode(text);
+            std::filesystem::path p_out(out_path);
+            if (p_out.has_parent_path()) std::filesystem::create_directories(p_out.parent_path());
+            // Save uncompressed little-endian 1D float32 NPY v1.0
+            std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" + std::to_string(vec.size()) + ",), }";
+            while ((10 + dict.size() + 1) % 64 != 0) dict.push_back(' ');
+            dict.push_back('\n');
+            std::ofstream nf(out_path, std::ios::binary);
+            if (!nf) throw std::runtime_error("Cannot open NPY output: " + out_path);
+            uint8_t hdr[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0,
+                               static_cast<uint8_t>(dict.size() & 0xFFu),
+                               static_cast<uint8_t>((dict.size() >> 8) & 0xFFu)};
+            nf.write(reinterpret_cast<const char*>(hdr), 10);
+            nf.write(dict.data(), static_cast<std::streamsize>(dict.size()));
+            nf.write(reinterpret_cast<const char*>(vec.data()), static_cast<std::streamsize>(vec.size() * sizeof(float)));
+            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "Encoded " << vec.size() << "-d vector in " << std::fixed << std::setprecision(3)
+                      << secs << "s -> " << out_path << "\n";
+            return 0;
+        }
         std::string text = (cmd == "write") ? "The quick brown fox jumps over the lazy dog" : "cat";
         std::string model_path = (cmd == "draw") ? "sketch.npz" : "hand.npz";
+        std::string siglip_path = "siglip-text.npz";
         std::string writer = "";
         std::string text_vec_path = "";
         double temperature = -1.0;
@@ -1504,13 +1595,14 @@ int main(int argc, char** argv) {
         std::string out_path = (cmd == "draw") ? "out/sketch.svg" : "out/hand.svg";
         bool text_set = false;
 
-        for (int i = 2; i < argc; ++i) {
-            std::string arg = argv[i];
+        for (int i = 2; i < nargs; ++i) {
+            const std::string& arg = args[i];
             auto next = [&]() -> std::string {
-                if (i + 1 >= argc) throw std::runtime_error("Missing value for " + arg);
-                return argv[++i];
+                if (i + 1 >= nargs) throw std::runtime_error("Missing value for " + arg);
+                return args[++i];
             };
             if (arg == "--model") model_path = next();
+            else if (arg == "--siglip") siglip_path = next();
             else if (arg == "--writer" || arg == "--source") writer = next();
             else if (arg == "--text_vec") text_vec_path = next();
             else if (arg == "--temperature") temperature = std::stod(next());
@@ -1532,6 +1624,7 @@ int main(int argc, char** argv) {
 
         auto t0 = std::chrono::steady_clock::now();
         inkcraft::InkCraft eng(model_path);
+        eng.set_siglip_path(siglip_path);
 
         if (list_writers) {
             for (size_t i = 1; i < eng.writers.size(); ++i) {
@@ -1551,8 +1644,7 @@ int main(int argc, char** argv) {
             if (temperature < 0.0) temperature = static_cast<double>(style.back());
         } else {
             int w_idx = eng.writer_index(writer);
-            const float* w_ptr = eng.writer_emb.data.data() + static_cast<size_t>(w_idx) * eng.C;
-            std::copy(w_ptr, w_ptr + eng.C, writer_vec.begin());
+            eng.writer_emb.copy_row(w_idx, writer_vec.data());
         }
         if (temperature < 0.0) temperature = (cmd == "draw") ? 0.6 : 0.0;
 
