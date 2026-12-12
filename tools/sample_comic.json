@@ -1,0 +1,55 @@
+{
+  "title": "THE INK QUEST",
+  "title_writer": "sam",
+  "cols": 2,
+  "panel_width": 360,
+  "panel_height": 260,
+  "gap": 18,
+  "hand_model": "hand.npz",
+  "sketch_model": "data/comic_faces/characters_best.npz",
+  "characters": {
+    "hero": { "writer": "sam", "source": "comic_faces", "stroke": 2.2 },
+    "buddy": { "writer": "1xbo4", "source": "comic_faces", "stroke": 2.1 }
+  },
+  "panels": [
+    {
+      "fx": ["rain"],
+      "elements": [
+        { "character": "hero", "prompt": "hat", "x": 0.32, "y": 0.68, "scale": 0.52, "seed": 1, "temperature": 0.3 },
+        { "character": "buddy", "prompt": "sunglasses", "x": 0.68, "y": 0.68, "scale": 0.52, "seed": 2, "flip": true, "temperature": 0.3 }
+      ],
+      "dialogue": [
+        { "character": "hero", "text": "Episode 1: The Rainy Alley", "x": 0.5, "y": 0.14, "style": "caption" },
+        { "character": "hero", "text": "Did you hear that?", "x": 0.45, "y": 0.36, "tail_to": [0.32, 0.52], "style": "speech" }
+      ]
+    },
+    {
+      "fx": ["speed_lines", "sweat"],
+      "elements": [
+        { "character": "buddy", "prompt": "pirate", "x": 0.5, "y": 0.66, "scale": 0.56, "seed": 3, "temperature": 0.3 }
+      ],
+      "dialogue": [
+        { "character": "buddy", "text": "Run! Faster!", "x": 0.52, "y": 0.22, "tail_to": [0.5, 0.48], "style": "speech" }
+      ]
+    },
+    {
+      "fx": ["impact"],
+      "elements": [
+        { "character": "hero", "prompt": "surprised", "x": 0.35, "y": 0.68, "scale": 0.52, "seed": 4, "temperature": 0.3 }
+      ],
+      "dialogue": [
+        { "character": "hero", "text": "BOOM!", "x": 0.62, "y": 0.38, "style": "sfx" }
+      ]
+    },
+    {
+      "elements": [
+        { "character": "hero", "prompt": "smiling", "x": 0.32, "y": 0.66, "scale": 0.52, "seed": 5, "temperature": 0.3 },
+        { "character": "buddy", "prompt": "topknot", "x": 0.68, "y": 0.66, "scale": 0.52, "seed": 6, "temperature": 0.3 }
+      ],
+      "dialogue": [
+        { "character": "buddy", "text": "Wait... are we okay?", "x": 0.5, "y": 0.24, "tail_to": [0.65, 0.48], "style": "thought" },
+        { "character": "hero", "text": "To be continued...", "x": 0.68, "y": 0.88, "style": "caption" }
+      ]
+    }
+  ]
+}

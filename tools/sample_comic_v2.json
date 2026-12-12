@@ -1,0 +1,54 @@
+{
+  "title": "COLORED COMIC V2",
+  "title_writer": "sam",
+  "cols": 2,
+  "panel_width": 360,
+  "panel_height": 260,
+  "gap": 18,
+  "hand_model": "hand.npz",
+  "sketch_model": "out/comic_v2/comic_v2.npz",
+  "characters": {
+    "hero": { "writer": "sam", "source": "comic_v2" },
+    "fox": { "writer": "1xbo4", "source": "comic_v2" }
+  },
+  "panels": [
+    {
+      "background": { "prompt": "house", "source": "comic_v2", "temperature": 0.2, "seed": 1 },
+      "elements": [
+        { "character": "fox", "prompt": "fox", "x": 0.35, "y": 0.72, "scale": 0.45, "seed": 2, "temperature": 0.2 }
+      ],
+      "dialogue": [
+        { "character": "fox", "text": "Welcome home!", "x": 0.52, "y": 0.22, "tail_to": [0.35, 0.55], "style": "speech" }
+      ]
+    },
+    {
+      "fx": ["speed_lines"],
+      "elements": [
+        { "character": "hero", "prompt": "hero", "x": 0.35, "y": 0.68, "scale": 0.50, "seed": 3, "temperature": 0.2 },
+        { "character": "fox", "prompt": "frog", "x": 0.70, "y": 0.74, "scale": 0.40, "seed": 4, "temperature": 0.2 }
+      ],
+      "dialogue": [
+        { "character": "hero", "text": "Look, a green frog!", "x": 0.52, "y": 0.20, "tail_to": [0.35, 0.48], "style": "speech" }
+      ]
+    },
+    {
+      "fx": ["rain"],
+      "elements": [
+        { "character": "fox", "prompt": "penguin", "x": 0.50, "y": 0.68, "scale": 0.50, "seed": 5, "temperature": 0.2 }
+      ],
+      "dialogue": [
+        { "character": "fox", "text": "Chilly weather...", "x": 0.50, "y": 0.20, "tail_to": [0.50, 0.48], "style": "thought" }
+      ]
+    },
+    {
+      "fx": ["impact"],
+      "elements": [
+        { "character": "hero", "prompt": "owl", "x": 0.50, "y": 0.68, "scale": 0.50, "seed": 6, "temperature": 0.2 }
+      ],
+      "dialogue": [
+        { "character": "hero", "text": "HOOT!", "x": 0.72, "y": 0.26, "style": "sfx" },
+        { "character": "hero", "text": "Format 3 in C++!", "x": 0.50, "y": 0.88, "style": "caption" }
+      ]
+    }
+  ]
+}
