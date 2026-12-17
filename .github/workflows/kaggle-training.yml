@@ -5,6 +5,14 @@ on:
     # Mon, Tue, Thu and Sat at 01:17 IST (previous day in UTC).
     - cron: '47 19 * * 0,1,3,5'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Start a short GPU check or a production training session
+        type: choice
+        default: smoke
+        options:
+          - smoke
+          - production
 
 permissions:
   contents: read
@@ -28,7 +36,7 @@ jobs:
           python-version: '3.12'
       - run: test -n "$KAGGLE_API_TOKEN" || { echo 'Add the KAGGLE_API_TOKEN Actions secret'; exit 1; }
       - run: python -m pip install --disable-pip-version-check kaggle==2.2.5 six
-      - if: github.event_name == 'workflow_dispatch'
+      - if: github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke'
         run: python tools/launch_kaggle_training.py --smoke
-      - if: github.event_name == 'schedule'
+      - if: github.event_name == 'schedule' || inputs.mode == 'production'
         run: python tools/launch_kaggle_training.py
