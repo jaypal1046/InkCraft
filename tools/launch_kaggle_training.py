@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import csv
 import io
 import json
 import os
@@ -24,8 +25,16 @@ def cli(*args, allow_missing=False):
     result = subprocess.run(["kaggle", *args], capture_output=True, text=True, encoding="utf-8",
                             errors="replace", timeout=300)
     output = result.stdout + result.stderr
-    if re.search(r"\b404\b", output) and allow_missing:
-        return None
+    if allow_missing:
+        if re.search(r"\b404\b", output):
+            return None
+        if args[1] == "status" and re.search(r"\b403\b|Permission .* was denied", output):
+            # Kaggle can report a missing private resource as a permission error.
+            ref = args[2]
+            search = ref.split("/", 1)[1].replace("-", " ")
+            owned = cli(args[0], "list", "--mine", "--search", search, "--csv")
+            if not any(row and row[0] == ref for row in csv.reader(io.StringIO(owned))):
+                return None
     if result.returncode:
         raise RuntimeError(output.strip())
     return output
