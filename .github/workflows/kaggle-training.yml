@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: test -n "$KAGGLE_API_TOKEN" || { echo 'Add the KAGGLE_API_TOKEN Actions secret'; exit 1; }
-      - run: python -m pip install --disable-pip-version-check kaggle==2.2.5
+      - run: python -m pip install --disable-pip-version-check kaggle==2.2.5 six
       - if: github.event_name == 'workflow_dispatch'
         run: python tools/launch_kaggle_training.py --smoke
       - if: github.event_name == 'schedule'
