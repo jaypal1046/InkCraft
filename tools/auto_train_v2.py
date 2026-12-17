@@ -5,12 +5,14 @@ deletes raw downloaded files after each batch, and exports a fast C++ .npz model
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 import re
 import shutil
 import sys
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -24,7 +26,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import inkcraft as P
+import lora as L
 import strokes as S
+import vision as V
 from inference import engine as mini
 from tools.comic_v2 import (
     N_STYLE,
@@ -305,11 +309,18 @@ def _augment_styled(styled, rng):
 # Open-Source Catalog & Batch Downloader (with auto-delete)
 # ---------------------------------------------------------------------------
 
+def _fetch_bytes(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": "inkcraft"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
 def _load_openmoji_catalog(cache_path, groups=("animals-nature", "smileys-emotion", "objects", "travel-places")):
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     if not os.path.exists(cache_path):
         print("Fetching OpenMoji catalog...", flush=True)
-        urllib.request.urlretrieve(OPENMOJI_META_URL, cache_path)
+        with open(cache_path, "wb") as f:
+            f.write(_fetch_bytes(OPENMOJI_META_URL, timeout=20))
     with open(cache_path, "r", encoding="utf-8") as f:
         items = json.load(f)
     kept = []
@@ -362,27 +373,43 @@ def _build_source_catalogs(staging_root, enabled_sources):
     return catalogs
 
 
-def _download_batch_and_extract(batch_items, staging_dir):
-    """Download SVG batch -> extract V2 StyledStrokes -> delete raw SVGs immediately."""
+def _download_batch_and_extract(batch_items, staging_dir, max_workers=8, timeout=10):
+    """Download SVG batch in parallel with timeouts -> extract V2 StyledStrokes -> delete raw SVGs."""
     os.makedirs(staging_dir, exist_ok=True)
     records = []
+    errors = 0
+
+    def _one(item):
+        url, label, src_name, item_id = item
+        svg_file = os.path.join(staging_dir, f"{item_id}.svg")
+        try:
+            data = _fetch_bytes(url, timeout=timeout)
+            with open(svg_file, "wb") as f:
+                f.write(data)
+            styled = parse_colored_svg(svg_file)
+            if styled:
+                return {"id": item_id, "label": label, "source": src_name, "styled": styled}
+        except Exception:
+            return None
+        finally:
+            if os.path.exists(svg_file):
+                os.remove(svg_file)
+        return None
+
     try:
-        for url, label, src_name, item_id in batch_items:
-            svg_file = os.path.join(staging_dir, f"{item_id}.svg")
-            try:
-                urllib.request.urlretrieve(url, svg_file)
-                styled = parse_colored_svg(svg_file)
-                if styled:
-                    records.append({"id": item_id, "label": label, "source": src_name, "styled": styled})
-            except Exception:
-                pass
-            finally:
-                # Immediately delete raw downloaded image/SVG file after extraction
-                if os.path.exists(svg_file):
-                    os.remove(svg_file)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_one, it) for it in batch_items]
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res is not None:
+                    records.append(res)
+                else:
+                    errors += 1
     finally:
         if os.path.exists(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
+    if not records and errors:
+        print(f"  [warn] 0/{len(batch_items)} SVGs downloaded (check internet/GitHub connectivity).", flush=True)
     return records
 
 
@@ -390,17 +417,28 @@ def _download_batch_and_extract(batch_items, staging_dir):
 # Always-On Mistake Penalization for V2
 # ---------------------------------------------------------------------------
 
-def _v2_mistake_penalty(model, batch_pool, v2_tok, lbl_enc, dev, ref_ink, src_id=1, n_rollouts=2, penalty_weight=0.05):
-    """Generate V2 rollouts and penalize mistakes (incomplete, collapsed, sparse, over_drawn, stutter)."""
+def _v2_mistake_penalty(
+    model,
+    batch_pool,
+    v2_tok,
+    lbl_enc,
+    dev,
+    ref_ink,
+    src_id=1,
+    n_rollouts=2,
+    penalty_weight=0.02,
+    tracker=None,
+):
+    """Generate V2 rollouts, score them in 2D against reference strokes, and penalize below-baseline mistakes."""
     model.eval()
-    bad_seqs, bad_ctxs = [], []
-    mistakes = []
+    seqs, ctxs, srcs, scores, reasons = [], [], [], [], []
     rng = np.random.default_rng()
 
     with torch.inference_mode():
         for _ in range(n_rollouts):
             rec = batch_pool[int(rng.integers(len(batch_pool)))]
-            ctx_vec = torch.from_numpy(lbl_enc.encode(rec["label"]))[None].to(dev)
+            ctx_val = rec["ctx_vec"] if "ctx_vec" in rec else rec["label"]
+            ctx_vec = torch.from_numpy(lbl_enc.encode(ctx_val))[None].to(dev)
             idx_t = torch.tensor([[v2_tok.BOS]], device=dev)
             out = model.generate(
                 idx_t, ctx_vec, min(model.cfg.block_size - 1, 240),
@@ -413,65 +451,44 @@ def _v2_mistake_penalty(model, batch_pool, v2_tok, lbl_enc, dev, ref_ink, src_id
             done = bool((gen == v2_tok.END).any())
             if done:
                 gen = gen[: int(np.flatnonzero(gen == v2_tok.END)[0])]
-            draw_toks = gen[gen < v2_tok.PAD]
-            st_list = v2_tok.decode_styled(draw_toks)
+            st_list = v2_tok.decode_styled(gen[gen < v2_tok.PAD])
             stks = [p for p, *_ in st_list if len(p) >= 2]
-            ink = S.ink_length(stks) if stks else 0.0
-            span = np.ptp(np.concatenate(stks), axis=0) if stks else np.zeros(2)
+            gen_pts = S.to_points(stks) if stks else np.zeros((0, 3), dtype=np.float32)
+            gt_stks = [p for p, *_ in rec["styled"] if len(p) >= 2]
+            gt_pts = S.to_points(gt_stks) if gt_stks else np.zeros((0, 3), dtype=np.float32)
+            score, reason = V.score_rollout_visual(gen_pts, gt_pts, gen, done, ref_ink, max(len(gt_stks), 1))
 
-            stutter, run = False, 1
-            for j in range(1, len(gen)):
-                run = run + 1 if gen[j] == gen[j - 1] else 1
-                if run > 8:
-                    stutter = True
-                    break
-
-            reason = None
-            if not done:
-                reason = "incomplete"
-            elif not stks or span[0] < 0.05 or span[1] < 0.05:
-                reason = "collapsed"
-            elif ink < 0.40 * ref_ink:
-                reason = "too_sparse"
-            elif ink > 2.2 * ref_ink:
-                reason = "over_drawn"
-            elif stutter:
-                reason = "stutter"
-
-            if reason is not None and len(out) >= 4:
-                bad_seqs.append(torch.from_numpy(out))
-                bad_ctxs.append(ctx_vec[0])
-                mistakes.append(reason)
+            if len(out) >= 4:
+                seqs.append(torch.from_numpy(out))
+                ctxs.append(ctx_vec[0])
+                srcs.append(src_id)
+                scores.append(score)
+                reasons.append(reason)
 
     model.train()
-    if not bad_seqs:
-        return None, mistakes
-
-    max_len = max(len(s) for s in bad_seqs)
-    x_bad = torch.full((len(bad_seqs), max_len - 1), v2_tok.PAD, dtype=torch.long, device=dev)
-    y_bad = torch.full((len(bad_seqs), max_len - 1), -1, dtype=torch.long, device=dev)
-    for b, s in enumerate(bad_seqs):
-        L = len(s) - 1
-        x_bad[b, :L] = s[:-1]
-        y_bad[b, :L] = s[1:]
-    ctx_bad = torch.stack(bad_ctxs).to(dev)
-    src_bad = torch.full((len(bad_seqs),), src_id, dtype=torch.long, device=dev)
-
-    logits, _ = model(x_bad, ctx_bad, source=src_bad)
-    log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
-    mask = y_bad >= 0
-    tok_lp = log_probs.gather(-1, y_bad.clamp(min=0).unsqueeze(-1)).squeeze(-1)
-    avg_lp = (tok_lp * mask).sum() / mask.sum().clamp(min=1)
-    penalty = penalty_weight * torch.clamp(avg_lp + 5.0, min=0.0)
-    return penalty, mistakes
+    if tracker is None:
+        tracker = V.VisualAdvantageTracker()
+    pen = tracker.loss(model, seqs, ctxs, srcs, scores, reasons, pad_id=v2_tok.PAD, weight=penalty_weight)
+    mistakes = [r for r in reasons if r is not None]
+    return pen, mistakes
 
 
 # ---------------------------------------------------------------------------
-# Weight Transfer from sketch.pt (Optional) -> Fast V2 Model
+# Weight Transfer from sketch.pt -> LoRA/QLoRA V2 Model
 # ---------------------------------------------------------------------------
 
-def _init_from_sketch_ckpt(sketch_path, v2_tok, n_sources, dev):
-    """Transfer geometric merges, tok_emb, head, and cross/self-attn knowledge from sketch.pt into Format-3 V2."""
+def _init_from_sketch_ckpt(
+    sketch_path,
+    v2_tok,
+    n_sources,
+    dev,
+    use_lora=True,
+    qlora_bits=0,
+    lora_rank=8,
+    lora_alpha=16.0,
+    adapt_bytes=False,
+):
+    """Transfer geometric merges, tok_emb, head, and transformer blocks from sketch.pt into Format-3 V2 with LoRA/QLoRA."""
     saved = P.read_checkpoint(sketch_path, device="cpu")
     raw_mcfg = saved["model_config"]
     mcfg = raw_mcfg if isinstance(raw_mcfg, P.ModelConfig) else P.ModelConfig(**raw_mcfg)
@@ -480,8 +497,14 @@ def _init_from_sketch_ckpt(sketch_path, v2_tok, n_sources, dev):
 
     mcfg.vocab_size = v2_tok.vocab_size
     mcfg.n_sources = n_sources
+    mcfg.pen_pos_jitter = 0
+    if adapt_bytes:
+        mcfg.context_dim = 0
+        mcfg.context_slots = 0
+        mcfg.context_width = 0
+        mcfg.context_kinds = 0
     model = P.InkTransformer(mcfg)
-    sd = saved["model"]
+    sd = dict(saved["model"])
 
     # Expand tok_emb.weight and head.weight to insert 19 style tokens cleanly between n_geo and PAD/END/WORD/BOS
     for key in ("tok_emb.weight", "head.weight"):
@@ -496,11 +519,34 @@ def _init_from_sketch_ckpt(sketch_path, v2_tok, n_sources, dev):
         extra = torch.randn(n_sources - old_src.shape[0], old_src.shape[1]) * 0.02
         sd["source_emb.weight"] = torch.cat([old_src, extra], dim=0)
 
+    if adapt_bytes:
+        for k in list(sd.keys()):
+            if k.startswith(("ctx_proj.", "ctx_slot.", "ctx_kind.", "hint_proj.")):
+                sd.pop(k, None)
+
     sd.pop("pen_deltas", None)
     model.load_state_dict(sd, strict=False)
-    for name, p in model.named_parameters():
-        p.requires_grad_(("tok_emb" in name) or ("head" in name) or ("source_emb" in name) or ("cross_attn" in name))
+    if use_lora:
+        unfreeze = ["tok_emb", "head", "source_emb"] + (["ctx_emb", "ctx_pos_emb"] if adapt_bytes else [])
+        info = L.apply_lora(model, rank=lora_rank, alpha=lora_alpha, bits=qlora_bits, unfreeze=tuple(unfreeze))
+        mode = f"QLoRA-{info['bits']}bit" if info["bits"] else "LoRA"
+        print(f"V2 {mode} (r={info['rank']}, {info['replaced']} layers): {info['trainable_params']:,} trainable params", flush=True)
+    else:
+        for name, p in model.named_parameters():
+            keep = ("tok_emb" in name) or ("head" in name) or ("source_emb" in name) or ("cross_attn" in name)
+            if adapt_bytes and ("ctx_emb" in name or "ctx_pos_emb" in name):
+                keep = True
+            p.requires_grad_(keep)
     return model.to(dev), saved["data_config"], mcfg, list(saved.get("sources") or [""])
+
+
+def _export_v2_npz(best_pt, best_npz, bits=8):
+    mini.export(best_pt, best_npz, bits=bits)
+    z = dict(np.load(best_npz))
+    meta = json.loads(str(z["meta"]))
+    meta["format"] = 3
+    z["meta"] = json.dumps(meta)
+    np.savez_compressed(best_npz, **z)
 
 
 def auto_stream_train(
@@ -511,10 +557,16 @@ def auto_stream_train(
     steps_per_batch=100,
     batch_size=12,
     lr=1e-3,
-    penalty_weight=0.05,
+    penalty_weight=0.02,
     from_sketch=None,
     replay_max=220,
     seed=0,
+    use_lora=True,
+    qlora_bits=0,
+    lora_rank=8,
+    lora_alpha=16.0,
+    adapt_bytes=False,
+    cnn_loss=True,
 ):
     os.makedirs(out_dir, exist_ok=True)
     staging_root = os.path.join("out", "_staging")
@@ -527,6 +579,16 @@ def auto_stream_train(
     dev = P.resolve_device("auto")
     grid = 0.015
     max_seq = 256
+    total_steps = max(1, batches * steps_per_batch)
+    train_cfg = P.TrainConfig(
+        batch_size=batch_size,
+        steps=total_steps,
+        learning_rate=lr,
+        embedding_lr=lr,
+        matrix_lr=min(0.02, max(lr * 4.0, lr)),
+        warmup=min(40, max(1, total_steps // 10)),
+        warmdown=0.6,
+    )
 
     if from_sketch:
         saved_sk = P.read_checkpoint(from_sketch, device="cpu")
@@ -534,20 +596,32 @@ def auto_stream_train(
         grid = saved_sk["data_config"]["grid"]
         max_seq = min(saved_sk["data_config"]["max_seq_length"], 320)
         v2_tok = V2Tokenizer(grid=grid, merges=merges)
+        base_vectors = saved_sk["data_config"].get("vectors", "")
+        if adapt_bytes or (base_vectors == "siglip" and not os.path.exists("siglip-text.npz")):
+            base_vectors = ""
+            adapt_bytes = True
         data_cfg = P.DataConfig(
-            dataset=",".join(active_sources), vectors=saved_sk["data_config"].get("vectors", ""),
+            dataset=",".join(active_sources), vectors=base_vectors,
             grid=grid, max_seq_length=max_seq, max_text_length=saved_sk["data_config"]["max_text_length"],
             text_end=True, label_drop=0.1, hint=float(saved_sk["data_config"].get("hint", 0.0)),
         )
         base_sources = list(saved_sk.get("sources") or [""])
         sources = base_sources + [s for s in active_sources if s not in base_sources]
-        model, _, mcfg, _ = _init_from_sketch_ckpt(from_sketch, v2_tok, len(sources), dev)
+        model, _, mcfg, _ = _init_from_sketch_ckpt(
+            from_sketch, v2_tok, len(sources), dev,
+            use_lora=use_lora, qlora_bits=qlora_bits, lora_rank=lora_rank,
+            lora_alpha=lora_alpha, adapt_bytes=adapt_bytes,
+        )
         from inference.words import Words
         words_enc = Words("siglip-text.npz") if data_cfg.vectors == "siglip" else None
         lbl_enc = P.Vectors(data_cfg, mcfg.context_width, mcfg.context_kinds) if data_cfg.vectors == "siglip" else P.Labels(data_cfg)
         if words_enc is not None:
             lbl_enc.worded = lambda t: words_enc(t)
-        optimizers = [torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)]
+        if L.has_lora(model):
+            optimizers = L.make_lora_optimizer(model, lr=lr, weight_decay=0.01)
+        else:
+            params = [p for p in model.parameters() if p.requires_grad]
+            optimizers = [torch.optim.AdamW([{"params": params, "lr": lr, "initial_lr": lr}], lr=lr)]
         print(f"Transferred sketch.pt knowledge -> Format-3 V2 ({sum(p.numel() for p in model.parameters() if p.requires_grad):,} trainable params)", flush=True)
     else:
         merges = []
@@ -564,19 +638,26 @@ def auto_stream_train(
         lbl_enc = P.Labels(data_cfg)
         mcfg = P.ModelConfig(
             n_layer=4, n_head=4, n_embd=160, n_sources=len(sources),
-            pen_rotary=True, vocab_size=v2_tok.vocab_size, block_size=max_seq,
+            pen_rotary=True, pen_pos_jitter=0, vocab_size=v2_tok.vocab_size, block_size=max_seq,
             **lbl_enc.model_fields(),
         )
         model = P.InkTransformer(mcfg).to(dev)
-        optimizers = P.make_optimizers(model, P.TrainConfig(batch_size=batch_size, steps=batches * steps_per_batch, learning_rate=lr))
+        optimizers = P.make_optimizers(model, train_cfg)
         print(f"Initialized fast tiny V2 student ({sum(p.numel() for p in model.parameters()):,} params) | sources={active_sources}", flush=True)
 
     P.attach_pen_deltas(model, v2_tok)
+    visual_loss_fn = V.SoftVisualLoss(canvas_size=48).to(dev) if cnn_loss else None
+    spatial_head = V.SpatialAuxHead(mcfg.n_embd, grid_size=16).to(dev) if cnn_loss else None
+    if spatial_head is not None:
+        optimizers[0].add_param_group({"params": list(spatial_head.parameters()), "lr": lr, "initial_lr": lr, "weight_decay": 0.0})
+
     replay_train, replay_val = [], []
     best_val = float("inf")
     best_pt = os.path.join(out_dir, "auto_v2_best.pt")
     best_npz = os.path.join(out_dir, "auto_v2_best.npz")
     bits = 6 if mcfg.n_embd >= 512 else 8
+    tracker = V.VisualAdvantageTracker()
+    penalty_warmup = max(30, total_steps // 6)
 
     def make_batch(pool, n_b, b_rng, augment=True):
         xs, ys, ctxs, srcs = [], [], [], []
@@ -615,6 +696,7 @@ def auto_stream_train(
 
         batch_items_list = [cat_items[int(k)] for k in slice_ix]
         print(f"\n=== Batch {b_idx + 1}/{batches} [{src_name}]: downloading {len(batch_items_list)} SVGs -> training -> deleting raw SVGs ===", flush=True)
+        t_dl = time.time()
         recs = _download_batch_and_extract(batch_items_list, os.path.join(staging_root, f"b{b_idx}"))
         if not recs:
             continue
@@ -630,30 +712,44 @@ def auto_stream_train(
         ref_inks = [S.ink_length([p for p, *_ in r["styled"] if len(p) >= 2]) for r in replay_train[-20:]]
         ref_ink = float(np.mean(ref_inks)) if ref_inks else 1.0
         labels_preview = ", ".join(r["label"] for r in recs[:6])
-        print(f"Extracted {len(recs)} V2 drawings ({labels_preview}...) | raw SVGs deleted | replay={len(replay_train)}/{len(replay_val)}", flush=True)
+        print(f"Extracted {len(recs)} V2 drawings in {time.time() - t_dl:.1f}s ({labels_preview}...) | raw SVGs deleted | replay={len(replay_train)}/{len(replay_val)}", flush=True)
 
         src_id = sources.index(src_name)
         model.train()
         mistakes_seen = []
+        t_step = time.time()
+        last_print_s = 0
         for s in range(1, steps_per_batch + 1):
             global_step += 1
             x, ctx, y, src = make_batch(replay_train, batch_size, rng, augment=True)
             x, ctx, y, src = x.to(dev), ctx.to(dev), y.to(dev), src.to(dev)
             for opt in optimizers:
                 opt.zero_grad(set_to_none=True)
-            _, loss = model(x, ctx, targets=y, source=src)
+            out = model(x, ctx, targets=y, source=src, return_hidden=(spatial_head is not None))
+            logits, loss = out[0], out[1]
+            if visual_loss_fn is not None:
+                v_loss, gt_canvas = visual_loss_fn(logits, x, y, model.pen_deltas, down_id=P.DOWN, up_id=P.UP, geo_weight=0.06, raster_weight=0.20)
+                loss = loss + v_loss
+                if spatial_head is not None:
+                    loss = loss + 0.15 * spatial_head(out[2], y >= 0, gt_canvas)
 
-            # ALWAYS-ON mistake penalization every 10 steps
-            if global_step % 10 == 0:
-                pen_loss, m_list = _v2_mistake_penalty(model, replay_train, v2_tok, lbl_enc, dev, ref_ink, src_id=src_id, n_rollouts=2, penalty_weight=penalty_weight)
+            if global_step >= penalty_warmup and global_step % 15 == 0:
+                pen_loss, m_list = _v2_mistake_penalty(
+                    model, replay_train, v2_tok, lbl_enc, dev, ref_ink,
+                    src_id=src_id, n_rollouts=2, penalty_weight=penalty_weight, tracker=tracker,
+                )
                 if m_list:
                     mistakes_seen.extend(m_list)
                 if pen_loss is not None:
                     loss = loss + pen_loss
 
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            params = [p for p in model.parameters() if p.requires_grad] + (list(spatial_head.parameters()) if spatial_head else [])
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            mult = P.lr_multiplier(global_step, train_cfg)
             for opt in optimizers:
+                for g in opt.param_groups:
+                    g["lr"] = g["initial_lr"] * mult
                 opt.step()
 
             if s % max(steps_per_batch // 2, 1) == 0 or s == steps_per_batch:
@@ -668,16 +764,19 @@ def auto_stream_train(
                     best_val = val_l
                     P.save_checkpoint(best_pt, model.cpu(), asdict(data_cfg), v2_tok.merges, step=global_step, sources=sources)
                     model.to(dev)
-                    mini.export(best_pt, best_npz, bits=bits)
-                    z = dict(np.load(best_npz))
-                    meta = json.loads(str(z["meta"]))
-                    meta["format"] = 3
-                    z["meta"] = json.dumps(meta)
-                    np.savez_compressed(best_npz, **z)
+                    _export_v2_npz(best_pt, best_npz, bits=bits)
                     tag = " | SAVED_BEST"
                 pen_str = f" | penalized={len(mistakes_seen)}({','.join(mistakes_seen[-3:])})"
                 mistakes_seen.clear()
                 print(f"  step {s}/{steps_per_batch} (total {global_step}) | train={loss.item():.4f} val={val_l:.4f}{pen_str}{tag}", flush=True)
+                t_step = time.time()
+                last_print_s = s
+            elif s == 1 or s % 10 == 0:
+                dt = time.time() - t_step
+                n_done = max(s - last_print_s, 1)
+                print(f"  step {s}/{steps_per_batch} (total {global_step}) | train={loss.item():.4f} | {dt / n_done:.2f}s/step", flush=True)
+                t_step = time.time()
+                last_print_s = s
 
     if os.path.exists(staging_root):
         shutil.rmtree(staging_root, ignore_errors=True)
@@ -693,8 +792,15 @@ def main():
     ap.add_argument("--steps_per_batch", type=int, default=80)
     ap.add_argument("--batch_size", type=int, default=12)
     ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--penalty_weight", type=float, default=0.05)
-    ap.add_argument("--from_sketch", default=None, help="Optional path to sketch.pt to transfer full 54M weights")
+    ap.add_argument("--penalty_weight", type=float, default=0.02)
+    ap.add_argument("--from_sketch", default=None, help="Optional path to sketch.pt to adapt via LoRA/QLoRA")
+    ap.add_argument("--lora", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--qlora", action="store_true")
+    ap.add_argument("--qlora_bits", type=int, default=0, choices=[0, 4, 8])
+    ap.add_argument("--lora_rank", type=int, default=8)
+    ap.add_argument("--lora_alpha", type=float, default=16.0)
+    ap.add_argument("--adapt_bytes", action="store_true")
+    ap.add_argument("--cnn_loss", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     auto_stream_train(
@@ -708,6 +814,12 @@ def main():
         penalty_weight=args.penalty_weight,
         from_sketch=args.from_sketch,
         seed=args.seed,
+        use_lora=args.lora or args.qlora,
+        qlora_bits=4 if args.qlora else args.qlora_bits,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        adapt_bytes=args.adapt_bytes,
+        cnn_loss=args.cnn_loss,
     )
 
 
