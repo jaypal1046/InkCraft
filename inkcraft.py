@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.nn import functional as F
 
-from strokes import Strokes, curves, grid, held_out, plot, stem, to_points, to_strokes
+from strokes import Strokes, curves, drawing_groups, grid, held_out, plot, stem, to_points, to_strokes
 
 
 @dataclass
@@ -76,6 +76,9 @@ class ModelConfig:
     block_size: int = -1
     context_vocab_size: int = -1
     context_block_size: int = -1
+    cnn_cond: bool = False
+    cnn_channels: int = 3
+    cnn_grid: int = 4
 
 
 @dataclass
@@ -657,8 +660,13 @@ def learn_tokens(cfg, each=400, fresh=False):
     paths = sorted(glob.glob(cfg.vocab)) or [p for p, _ in dataset_specs(cfg.dataset)]
     rng, base, corpus = np.random.default_rng(cfg.seed), ScribeTokenizer(grid=cfg.grid), []
     for path in paths:
-        bank = Bank(Strokes(path), True)
-        rows = rng.choice(len(bank), min(each, len(bank)), replace=False)
+        strokes = Strokes(path)
+        bank = Bank(strokes, True)
+        rows = np.arange(len(bank))
+        file = strokes.files[0]
+        if drawing_groups(file) is not None:
+            rows = rows[~held_out(file, cfg.holdout)]
+        rows = rng.choice(rows, min(each, len(rows)), replace=False)
         corpus += base.encode_bases([augment(bank[i], cfg, rng) for i in rows])
     merges, names = learn_merges(corpus, cfg.n_merges), [name_of(p) for p in paths]
     if cfg.tokens:
@@ -985,6 +993,9 @@ class InkTransformer(nn.Module):
         self.register_buffer("pen_deltas", torch.zeros(cfg.vocab_size, 2, dtype=torch.long))
         if cfg.pen_pos_bands > 0:
             self.pen_pos_proj = nn.Linear(4 * cfg.pen_pos_bands, cfg.n_embd, bias=False)
+        if cfg.cnn_cond:
+            from vision import StrokeCNN
+            self.ref_cnn = StrokeCNN(cfg.cnn_channels, cfg.n_embd, grid=cfg.cnn_grid)
         self.init_weights()
         print(f"InkTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
 
@@ -1028,8 +1039,19 @@ class InkTransformer(nn.Module):
             mask = torch.cat([mask, flags.any(1, keepdim=True)], 1)
         return c, mask
 
-    def encode_context(self, context, source=None):
+    def encode_context(self, context, source=None, ref_image=None):
         c, mask = self.told_vectors(context) if context.is_floating_point() else self.told_bytes(context)
+        if self.cfg.cnn_cond:
+            if ref_image is not None:
+                ref_in = ref_image.to(device=c.device, dtype=c.dtype)
+                has_img = ref_in.abs().amax(dim=(1, 2, 3)) > 0
+                vis = self.ref_cnn(ref_in)
+                vis_mask = has_img[:, None].expand(-1, vis.size(1))
+            else:
+                vis = c.new_zeros(c.size(0), self.cfg.cnn_grid * self.cfg.cnn_grid, c.size(2))
+                vis_mask = mask.new_zeros(mask.size(0), vis.size(1))
+            c = torch.cat([c, vis], dim=1)
+            mask = torch.cat([mask, vis_mask], dim=1)
         if self.cfg.n_sources > 0:
             w = torch.zeros(len(context), dtype=torch.long, device=context.device) if source is None else source
             if self.training or self.cfg.source_dropout >= 1:
@@ -1038,14 +1060,16 @@ class InkTransformer(nn.Module):
             mask = torch.cat([torch.ones_like(mask[:, :1]), mask], dim=1)
         return c, (mask | ~mask.any(-1, keepdim=True))[:, None, None, :]
 
-    def logits(self, x, c, ctx_mask, rotary, self_mask=None, caches=None):
+    def logits(self, x, c, ctx_mask, rotary, self_mask=None, caches=None, return_hidden=False):
         x0 = x
         for i, block in enumerate(self.blocks):
             x = block(self.resid_scale[i] * x + self.x0_scale[i] * x0, c, rotary, ctx_mask,
                       self_mask, caches[i] if caches else None)
-        return 15 * torch.tanh(self.head(rms_norm(x)) / 15)
+        h = rms_norm(x)
+        out = 15 * torch.tanh(self.head(h) / 15)
+        return (out, h) if return_hidden else out
 
-    def forward(self, idx, context, targets=None, source=None):
+    def forward(self, idx, context, targets=None, source=None, ref_image=None, return_hidden=False):
         B, T = idx.shape
         assert T <= self.cfg.block_size, f"sequence length {T} > block size {self.cfg.block_size}"
         pen_xy = self.pen_deltas[idx].cumsum(dim=1)
@@ -1055,28 +1079,35 @@ class InkTransformer(nn.Module):
         head_dim = self.cfg.n_embd // self.cfg.n_head
         rotary = (pen_rotary_tables(torch.arange(T, device=idx.device), pen_xy, head_dim) if self.cfg.pen_rotary
                   else rotary_tables(T, head_dim, idx.device))
-        logits = self.logits(self.embed(idx, pen_xy), *self.encode_context(context, source), rotary)
+        res = self.logits(self.embed(idx, pen_xy), *self.encode_context(context, source, ref_image=ref_image),
+                          rotary, return_hidden=return_hidden)
+        logits, hidden = res if return_hidden else (res, None)
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(),
                                    ignore_index=IGNORE_INDEX)
-        return logits, loss
+        return (logits, loss, hidden) if return_hidden else (logits, loss)
 
     @torch.inference_mode()
     def generate(self, idx, context, max_new_tokens, temperature=1.0, top_k=None,
-                 do_sample=True, end_token=None, pad_token=None, source=None, generator=None, guidance=1.0, blank=None):
+                 do_sample=True, end_token=None, pad_token=None, source=None, generator=None, guidance=1.0, blank=None,
+                 ref_image=None):
         was_training = self.training
         self.eval()
         B, T0 = idx.shape
         G = 1 if guidance == 1 or blank is None else 2
+        if ref_image is not None and ref_image.size(0) == 1 and B > 1:
+            ref_image = ref_image.expand(B, -1, -1, -1)
         if G == 2:
             context = torch.cat([context, blank.to(context.device).expand(B, -1)])
             source = None if source is None else source.repeat(2)
+            if ref_image is not None:
+                ref_image = torch.cat([ref_image, torch.zeros_like(ref_image)], dim=0)
         n, dev = min(T0 + max_new_tokens, self.cfg.block_size), idx.device
         head_dim = self.cfg.n_embd // self.cfg.n_head
         caches = [torch.zeros(2, G * B, self.cfg.n_head, n, head_dim, device=dev) for _ in self.blocks]
         cos, sin = rotary_tables(n, head_dim, dev)
-        c, ctx_mask = self.encode_context(context, source)
+        c, ctx_mask = self.encode_context(context, source, ref_image=ref_image)
         slots, t = torch.arange(n, device=dev), torch.zeros(1, dtype=torch.long, device=dev)
         pen_xy = torch.zeros(B, 1, 2, dtype=torch.long, device=dev)
         done = torch.zeros(B, dtype=torch.bool, device=dev)
@@ -1099,13 +1130,16 @@ class InkTransformer(nn.Module):
             if G == 2:
                 told, untold = logits.log_softmax(-1).chunk(2)
                 logits = untold + guidance * (told - untold)
-            logits = logits / temperature
-            if top_k is not None:
-                v, _ = torch.topk(logits, top_k)
-                logits[logits < v[:, [-1]]] = -float("inf")
-            nxt = torch.where(torch.as_tensor(do_sample, device=dev).view(-1, 1),
-                              torch.multinomial(F.softmax(logits, dim=-1), 1, generator=generator),
-                              logits.argmax(dim=-1, keepdim=True))
+            sample_mask = torch.as_tensor(do_sample, device=dev) & (temperature > 0)
+            if sample_mask.any():
+                scaled = logits / max(temperature, 1e-6)
+                if top_k is not None:
+                    v, _ = torch.topk(scaled, top_k)
+                    scaled[scaled < v[:, [-1]]] = -float("inf")
+                sampled = torch.multinomial(F.softmax(scaled, dim=-1), 1, generator=generator)
+                nxt = torch.where(sample_mask.view(-1, 1), sampled, logits.argmax(dim=-1, keepdim=True))
+            else:
+                nxt = logits.argmax(dim=-1, keepdim=True)
             if end_token is not None:
                 nxt[done] = pad_token if pad_token is not None else end_token
                 done |= nxt.squeeze(1) == end_token
@@ -1199,8 +1233,10 @@ def attach_pen_deltas(model, stroke_tok):
 
 def save_checkpoint(path, model, data_config, merges=None, optimizers=None,
                     step=None, best_loss=None, sources=None):
+    import lora as L
+    state = L.merged_state_dict(model) if L.has_lora(model) else model.state_dict()
     checkpoint = {
-        "model": model.state_dict(),
+        "model": state,
         "model_config": asdict(model.cfg),
         "data_config": data_config,
         "merges": [[int(a), int(b), int(c)] for a, b, c in (merges or [])],

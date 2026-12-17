@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import zlib
 
 import numpy as np
@@ -225,8 +226,33 @@ class Strokes:
         return {**self.meta(i), "strokes": self.strokes(i)}
 
 
+def drawing_groups(f):
+    if "drawing_id" in f.tables:
+        return [f.tables["drawing_id"][j] or f.tables["id"][i]
+                for j, i in zip(f.cols["drawing_id"], f.cols["id"])]
+    ids = [f.tables["id"][j] for j in f.cols["id"]]
+    # Older pack-img datasets used char_<cell>_<variant> without a group column.
+    if ids and all(re.fullmatch(r"char_\d{2,}_\d{2,}", row_id) for row_id in ids):
+        return [row_id.rsplit("_", 1)[0] for row_id in ids]
+    return None
+
+
 def held_out(f, holdout):
-    return np.array([zlib.crc32(f.tables["id"][j].encode()) % holdout == 0 for j in f.cols["id"]])
+    row_ids = f.cols["id"]
+    if holdout <= 0:
+        return np.zeros(len(row_ids), dtype=bool)
+    groups = drawing_groups(f)
+    if groups is None:
+        return np.array([zlib.crc32(f.tables["id"][j].encode()) % holdout == 0 for j in row_ids], dtype=bool)
+
+    hashes = {group: zlib.crc32(group.encode()) for group in set(groups)}
+    if len(hashes) < 2:
+        return np.zeros(len(row_ids), dtype=bool)
+    selected = {group for group, digest in hashes.items() if digest % holdout == 0}
+    fallback = min(hashes, key=lambda group: (hashes[group], group))
+    if not selected or len(selected) == len(hashes):
+        selected = {fallback}
+    return np.array([group in selected for group in groups], dtype=bool)
 
 
 def to_points(strokes):
