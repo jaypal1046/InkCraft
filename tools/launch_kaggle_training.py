@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DATASET_SLUG = "inkcraft-v2-checkpoints"
 OUTPUT_FILES = ("ckpt_latest.pt", "inkcraft_v2_best.pt", "inkcraft_v2_best.npz", "run.json")
+EVALUATION_FILES = ("best-evaluation.json", "best-evaluation.svg")
+OPTIONAL_OUTPUT_FILES = (*EVALUATION_FILES, "baseline-evaluation.json", "baseline-evaluation.svg")
 
 
 def cli(*args, allow_missing=False):
@@ -44,7 +46,7 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists):
     outputs = work / "outputs"
     outputs.mkdir()
     cli("kernels", "output", kernel, "-p", str(outputs),
-        "--file-pattern", r"(^|/)(ckpt_latest\.pt|inkcraft_v2_best\.pt|inkcraft_v2_best\.npz|run\.json)$")
+        "--file-pattern", r"(^|/)(ckpt_latest\.pt|inkcraft_v2_best\.pt|inkcraft_v2_best\.npz|run\.json|(?:best|baseline)-evaluation\.(?:json|svg))$")
     staged = work / "checkpoint"
     staged.mkdir()
     for name in OUTPUT_FILES:
@@ -52,6 +54,10 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists):
         if len(matches) != 1 or not matches[0].stat().st_size:
             raise RuntimeError(f"Completed notebook did not return a single nonempty {name}")
         shutil.move(matches[0], staged / name)
+    for name in OPTIONAL_OUTPUT_FILES:
+        matches = list(outputs.rglob(name))
+        if len(matches) == 1 and matches[0].stat().st_size:
+            shutil.move(matches[0], staged / name)
     marker = (staged / "run.json").read_bytes()
     (staged / "dataset-metadata.json").write_text(json.dumps({
         "id": dataset, "title": "InkCraft V2 Checkpoints", "licenses": [{"name": "other"}],
@@ -104,13 +110,16 @@ if {bool(dataset)!r}:
     args.extend(["--resume", str(checkpoint)])
     for name in ("inkcraft_v2_best.pt", "inkcraft_v2_best.npz"):
         shutil.copy2(checkpoint.parent / name, out / name)
+    for name in {EVALUATION_FILES!r}:
+        if (checkpoint.parent / name).is_file():
+            shutil.copy2(checkpoint.parent / name, out / name)
 if {smoke!r}:
     args.extend(["--n_layer", "2", "--n_head", "2", "--n_embd", "64", "--batch_size", "2", "--steps_per_batch", "10"])
 with tempfile.TemporaryDirectory() as directory:
     with zipfile.ZipFile(io.BytesIO(base64.b64decode({payload!r}))) as archive:
         archive.extractall(directory)
     subprocess.run([sys.executable, "tools/kaggle_train_v2.py", *args], cwd=directory, check=True)
-for name in {OUTPUT_FILES[:-1]!r}:
+for name in {(*OUTPUT_FILES[:-1], *EVALUATION_FILES)!r}:
     if not (out / name).is_file():
         raise RuntimeError(f"Training finished without {{name}}")
 (out / "run.json").write_text({json.dumps({"id": uuid.uuid4().hex})!r}, encoding="utf-8")

@@ -68,6 +68,65 @@ def _quad_bezier(p0, p1, p2, n=6):
     return (u ** 2) * p0 + 2 * u * t * p1 + (t ** 2) * p2
 
 
+def _arc_points(start, end, rx, ry, degrees, large, sweep):
+    """SVG endpoint-to-center arc conversion, including rotated ellipses."""
+    rx, ry = abs(rx), abs(ry)
+    if np.allclose(start, end):
+        return []
+    if not rx or not ry:
+        return [end]
+    angle = math.radians(degrees)
+    c, sn = math.cos(angle), math.sin(angle)
+    rot = np.array([[c, -sn], [sn, c]])
+    x, y = rot.T @ ((start - end) / 2)
+    scale = max(1., math.sqrt((x/rx)**2 + (y/ry)**2))
+    rx, ry = rx*scale, ry*scale
+    ratio = max(0., (rx*rx*ry*ry - rx*rx*y*y - ry*ry*x*x) /
+                max(rx*rx*y*y + ry*ry*x*x, 1e-30))
+    factor = (-1 if bool(large) == bool(sweep) else 1) * math.sqrt(ratio)
+    center_local = np.array([factor*rx*y/ry, -factor*ry*x/rx])
+    center = rot @ center_local + (start+end)/2
+    u = (np.array([x,y])-center_local)/[rx,ry]
+    v = (-np.array([x,y])-center_local)/[rx,ry]
+    theta = math.atan2(u[1], u[0])
+    delta = math.atan2(u[0]*v[1]-u[1]*v[0], np.dot(u,v))
+    if sweep and delta < 0:
+        delta += 2*math.pi
+    elif not sweep and delta > 0:
+        delta -= 2*math.pi
+    t = np.linspace(theta, theta+delta, max(4, math.ceil(abs(delta)*6))+1)[1:]
+    points = np.column_stack([rx*np.cos(t), ry*np.sin(t)]) @ rot.T + center
+    points[-1] = end
+    return points
+
+
+def _svg_transform(value):
+    result = np.eye(3)
+    for name, args in re.findall(r"([a-zA-Z]+)\s*\(([^)]*)\)", value or ""):
+        v = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?", args)]
+        m = np.eye(3)
+        if name == "matrix" and len(v) == 6:
+            a,b,c,d,e,f = v
+            m = np.array([[a,c,e],[b,d,f],[0,0,1.]])
+        elif name == "translate" and len(v) in (1,2):
+            m[:2,2] = [v[0], v[1] if len(v)==2 else 0]
+        elif name == "scale" and len(v) in (1,2):
+            m[0,0],m[1,1] = v[0],v[-1]
+        elif name == "rotate" and len(v) in (1,3):
+            a = math.radians(v[0])
+            m[:2,:2] = [[math.cos(a),-math.sin(a)],[math.sin(a),math.cos(a)]]
+            if len(v)==3:
+                pivot = np.asarray(v[1:])
+                m[:2,2] = pivot-m[:2,:2]@pivot
+        elif name in ("skewX","skewY") and len(v)==1:
+            m[0,1] = math.tan(math.radians(v[0])) if name=="skewX" else 0
+            m[1,0] = math.tan(math.radians(v[0])) if name=="skewY" else 0
+        else:
+            raise ValueError(f"Unsupported SVG transform {name}")
+        result = result @ m
+    return result
+
+
 def _tokenize_svg_d(d):
     return re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?", d)
 
@@ -80,6 +139,7 @@ def _flatten_svg_path(d):
     start = np.zeros(2, dtype=float)
     last_ctrl = None
     cmd = None
+    prev_cmd = None
     i = 0
 
     def num():
@@ -97,6 +157,11 @@ def _flatten_svg_path(d):
             i += 1
         elif cmd is None:
             break
+        if cmd in ("S", "s") and prev_cmd not in ("C", "c", "S", "s"):
+            last_ctrl = None
+        if cmd in ("T", "t") and prev_cmd not in ("Q", "q", "T", "t"):
+            last_ctrl = None
+        prev_cmd = cmd
 
         if cmd in ("M", "m"):
             if cur:
@@ -168,10 +233,7 @@ def _flatten_svg_path(d):
             while is_num():
                 rx, ry, rot, large, sweep, x, y = num(), num(), num(), num(), num(), num(), num()
                 end = np.array([x, y]) if cmd == "A" else pos + np.array([x, y])
-                # Approximate arc with midpoint + endpoint
-                mid = (pos + end) * 0.5
-                cur.append(mid)
-                cur.append(end.copy())
+                cur.extend(_arc_points(pos, end, rx, ry, rot, large, sweep))
                 pos = end
             last_ctrl = None
         elif cmd in ("Z", "z"):
@@ -189,7 +251,7 @@ def _flatten_svg_path(d):
     return [sp for sp in subpaths if len(sp) >= 2]
 
 
-def parse_colored_svg(svg_path, max_strokes=28):
+def parse_colored_svg(svg_path, max_strokes=None):
     """Parse an OpenMoji / Twemoji / Open-Peeps SVG into normalized V2 StyledStrokes (inheriting <g> styles)."""
     tree = ET.parse(svg_path)
     root = tree.getroot()
@@ -224,8 +286,7 @@ def parse_colored_svg(svg_path, max_strokes=28):
         has_fill = bool(fill and fill.lower() != "none")
         has_stroke = bool(stroke and stroke.lower() != "none")
         if not has_fill and not has_stroke:
-            has_stroke = True
-            stroke = "#111111"
+            return None
         if has_fill and has_stroke:
             shape, col_str = SHAPE_FILL_STROKE, fill
         elif has_fill:
@@ -236,9 +297,14 @@ def parse_colored_svg(svg_path, max_strokes=28):
         color = _nearest_color(col_str)
         return tech, shape, color
 
-    def walk(elem, parent_style):
+    def walk(elem, parent_style, parent_transform):
         cur_style = resolve_style(elem, parent_style)
         tag = elem.tag.split("}")[-1]
+        if tag in ("defs", "clipPath", "mask", "symbol", "metadata", "title", "desc"):
+            return
+        if elem.attrib.get("display") == "none" or elem.attrib.get("visibility") == "hidden":
+            return
+        transform = parent_transform @ _svg_transform(elem.attrib.get("transform"))
         paths = []
         if tag == "path" and "d" in elem.attrib:
             paths = _flatten_svg_path(elem.attrib["d"])
@@ -271,19 +337,21 @@ def parse_colored_svg(svg_path, max_strokes=28):
             paths = [np.array([[x1, y1], [x2, y2]])]
 
         if paths:
-            tech, shape, color = to_v2_attrs(cur_style)
-            for p in paths:
-                if len(p) > 20:
-                    idx = np.linspace(0, len(p) - 1, 20).astype(int)
-                    p = p[idx]
-                styled.append((p, tech, shape, color))
+            attrs = to_v2_attrs(cur_style)
+            if attrs is not None:
+                tech, shape, color = attrs
+                for p in paths:
+                    p = p @ transform[:2,:2].T + transform[:2,2]
+                    if shape != SHAPE_STROKE and not np.allclose(p[0], p[-1]):
+                        p = np.vstack([p,p[0]])
+                    styled.append((p, tech, shape, color))
 
         for child in elem:
-            walk(child, cur_style)
+            walk(child, cur_style, transform)
 
-    walk(root, ("none", "none", "2"))
-    if len(styled) > max_strokes:
-        styled = styled[:max_strokes]
+    walk(root, ("black", "none", "1"), np.eye(3))
+    if max_strokes is not None and len(styled) > max_strokes:
+        return []
     return _normalize_styled(styled)
 
 
@@ -410,7 +478,7 @@ def _download_batch_and_extract(batch_items, staging_dir, max_workers=8, timeout
             shutil.rmtree(staging_dir, ignore_errors=True)
     if not records and errors:
         print(f"  [warn] 0/{len(batch_items)} SVGs downloaded (check internet/GitHub connectivity).", flush=True)
-    return records
+    return sorted(records, key=lambda r: r["id"])
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +509,7 @@ def _v2_mistake_penalty(
             ctx_vec = torch.from_numpy(lbl_enc.encode(ctx_val))[None].to(dev)
             idx_t = torch.tensor([[v2_tok.BOS]], device=dev)
             out = model.generate(
-                idx_t, ctx_vec, min(model.cfg.block_size - 1, 240),
+                idx_t, ctx_vec, model.cfg.block_size - 1,
                 do_sample=True, temperature=0.5, top_k=8,
                 end_token=v2_tok.END, pad_token=v2_tok.PAD,
                 source=torch.tensor([src_id], device=dev),
@@ -456,7 +524,7 @@ def _v2_mistake_penalty(
             gen_pts = S.to_points(stks) if stks else np.zeros((0, 3), dtype=np.float32)
             gt_stks = [p for p, *_ in rec["styled"] if len(p) >= 2]
             gt_pts = S.to_points(gt_stks) if gt_stks else np.zeros((0, 3), dtype=np.float32)
-            score, reason = V.score_rollout_visual(gen_pts, gt_pts, gen, done, ref_ink, max(len(gt_stks), 1))
+            score, reason = V.score_rollout_visual(gen_pts, gt_pts, gen, done, S.ink_length(gt_stks), max(len(gt_stks), 1))
 
             if len(out) >= 4:
                 seqs.append(torch.from_numpy(out))

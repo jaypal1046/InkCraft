@@ -2,7 +2,7 @@
 
 Designed for Kaggle T4 GPUs:
 - Trains a compact ~8.5M-parameter Format-3 V2 model 100% from scratch (no old weights needed).
-- Streams open-source datasets (OpenMoji + Open-Peeps + Twemoji + QuickDraw comic/animals),
+- Streams open-source datasets (OpenMoji + Twemoji + QuickDraw) and original full-body rigs,
   deletes raw downloads immediately after each batch, and keeps an in-memory replay buffer.
 - Always-on mistake penalization + CUDA AMP mixed precision + resumable checkpoints across sessions.
 - Exports quantized inkcraft_v2_best.npz ready for pure C++ inference (inkcraft.exe).
@@ -45,7 +45,11 @@ from tools.comic_v2 import (
     TECH_MED,
     V2Tokenizer,
     _normalize_styled,
+    save_v2_svg,
 )
+from tools.kaggle_curriculum import (CHAR_SOURCE, character_batch, character_holdout,
+    svg_holdout, record_key, dedupe, fit_tokens, balanced_pick, benchmark_sample,
+    SKETCH_PROMPTS, ICON_PROMPTS)
 
 QUICKDRAW_CATEGORIES = [
     "cat", "dog", "lion", "bear", "rabbit", "tiger", "elephant",
@@ -55,14 +59,14 @@ QUICKDRAW_CATEGORIES = [
 QUICKDRAW_URL = "https://storage.googleapis.com/quickdraw_dataset/full/simplified/{cat}.ndjson"
 
 
-def _stream_quickdraw_batch(cat, limit=120):
+def _stream_quickdraw_batch(cat, limit=120, offset=0):
     """Stream up to `limit` recognized drawings for a QuickDraw category without saving to disk."""
     url = QUICKDRAW_URL.format(cat=urllib.parse.quote(cat))
     records = []
     try:
         with urllib.request.urlopen(url, timeout=25) as resp:
-            seen = 0
-            while len(records) < limit and seen < limit * 3:
+            seen = accepted = 0
+            while len(records) < limit and seen < (offset + limit) * 4:
                 line = resp.readline()
                 if not line:
                     break
@@ -82,8 +86,11 @@ def _stream_quickdraw_batch(cat, limit=120):
                         stks.append((pts, TECH_BOLD if len(stks) == 0 else TECH_MED, SHAPE_STROKE, 0))
                 normed = _normalize_styled(stks)
                 if normed:
+                    accepted += 1
+                    if accepted <= offset:
+                        continue
                     records.append({
-                        "id": f"qd_{cat}_{len(records):04d}",
+                        "id": f"qd_{cat}_{row.get('key_id', accepted)}",
                         "label": cat,
                         "source": "quickdraw",
                         "styled": normed,
@@ -100,8 +107,9 @@ def _learn_initial_merges(catalogs, staging_root, grid, n_merges=512):
         if items:
             bootstrap.extend(items[:8])
     recs = _download_batch_and_extract(bootstrap, os.path.join(staging_root, "boot"))
-    recs.extend(_stream_quickdraw_batch("cat", limit=40))
-    recs.extend(_stream_quickdraw_batch("castle", limit=40))
+    recs.extend(character_batch(0, 24))
+    recs.extend(_stream_quickdraw_batch("cat", limit=40, offset=8))
+    recs.extend(_stream_quickdraw_batch("castle", limit=40, offset=8))
     geo_tok = P.ScribeTokenizer(grid=grid)
     raw_seqs = []
     for r in recs:
@@ -117,11 +125,11 @@ def train_kaggle_v2(
     batches=120,
     batch_items=24,
     steps_per_batch=150,
-    batch_size=32,
+    batch_size=16,
     n_layer=8,
     n_head=8,
     n_embd=256,
-    max_seq=384,
+    max_seq=640,
     grid=0.0125,
     lr=6e-4,
     penalty_weight=0.02,
@@ -148,8 +156,12 @@ def train_kaggle_v2(
         raise RuntimeError("Kaggle did not allocate a CUDA GPU")
     print(f"Device: {dev} | AMP={use_amp}", flush=True)
 
-    enabled_svg_sources = ("openmoji", "openpeeps", "twemoji")
-    catalogs = _build_source_catalogs(staging_root, enabled_svg_sources)
+    enabled_svg_sources = ("openmoji", "twemoji")
+    all_catalogs = _build_source_catalogs(staging_root, enabled_svg_sources)
+    catalogs = {name: [item for item in items if not svg_holdout(item)]
+                for name, items in all_catalogs.items()}
+    holdout_catalogs = {name: [item for item in items if svg_holdout(item)]
+                        for name, items in all_catalogs.items()}
     sources = ["", "openmoji", "openpeeps", "twemoji", "quickdraw"]
     rng = np.random.default_rng(seed)
 
@@ -178,6 +190,8 @@ def train_kaggle_v2(
     lora_cfg = None
     replay_train, replay_val = [], []
     saved = {}
+    curriculum_version = 3
+    migrated = False
     if resume_path and os.path.exists(resume_path):
         print(f"Resuming from {resume_path}...", flush=True)
         saved = torch.load(resume_path, map_location="cpu", weights_only=False)
@@ -188,6 +202,9 @@ def train_kaggle_v2(
         v2_tok = V2Tokenizer(grid=grid, merges=merges)
         mcfg = P.ModelConfig(**saved["model_config"])
         mcfg.pen_pos_jitter = 0
+        # Rotary positions have no learned length-dependent weights; preserve all weights.
+        max_seq = max(max_seq, data_cfg.max_seq_length)
+        mcfg.block_size = data_cfg.max_seq_length = max_seq
         if data_cfg.vectors == "siglip":
             from inference.words import Words
             words_enc = Words("siglip-text.npz")
@@ -203,9 +220,17 @@ def train_kaggle_v2(
         global_step = int(saved.get("step", 0))
         best_val = float(saved.get("best_val", float("inf")))
         start_batch = int(saved.get("batch_idx", 0))
-        max_seq = data_cfg.max_seq_length
-        replay_train = saved.get("replay_train", [])
-        replay_val = saved.get("replay_val", [])
+        if saved.get("curriculum_version") == curriculum_version:
+            replay_train = saved.get("replay_train", [])
+            replay_val = saved.get("replay_val", [])
+        else:
+            # Old validation was rolling and contained atom-only characters. Do not
+            # carry its score, replay or partial batch into the new data protocol.
+            best_val = float("inf")
+            start_batch += int(bool(saved.get("batch_step", 0)))
+            saved["batch_step"] = 0
+            migrated = True
+            print("Migrating v1 checkpoint: preserving weights and optimizer, rebuilding replay/validation", flush=True)
         P.attach_pen_deltas(model, v2_tok)
         spatial_head = V.SpatialAuxHead(mcfg.n_embd, grid_size=16).to(dev) if cnn_loss else None
         if spatial_head is not None and "spatial_head" in saved:
@@ -240,6 +265,7 @@ def train_kaggle_v2(
             use_lora=use_lora, qlora_bits=qlora_bits, lora_rank=lora_rank,
             lora_alpha=lora_alpha, adapt_bytes=adapt_bytes,
         )
+        mcfg.block_size = max_seq
         if L.has_lora(model):
             unfreeze = ["tok_emb", "head", "source_emb"] + (["ctx_emb", "ctx_pos_emb"] if adapt_bytes else [])
             lora_cfg = {"rank": lora_rank, "alpha": lora_alpha, "bits": qlora_bits, "unfreeze": unfreeze}
@@ -258,8 +284,7 @@ def train_kaggle_v2(
         global_step, best_val, start_batch = 0, float("inf"), 0
     else:
         merges, boot_recs = _learn_initial_merges(catalogs, staging_root, grid, n_merges=512)
-        for k, r in enumerate(boot_recs):
-            (replay_val if k % 8 == 0 else replay_train).append(r)
+        replay_train.extend(boot_recs)
         v2_tok = V2Tokenizer(grid=grid, merges=merges)
         data_cfg = P.DataConfig(
             dataset=",".join(sources[1:]), vectors="", grid=grid,
@@ -297,7 +322,26 @@ def train_kaggle_v2(
     if use_amp and saved.get("scaler"):
         scaler.load_state_dict(saved["scaler"])
 
-    svg_order = {s: rng.permutation(len(items)) for s, items in catalogs.items()}
+    if not replay_val:
+        replay_val = character_holdout()
+        for name, items in holdout_catalogs.items():
+            # Prioritize named icon prompts, then use deterministic reserve candidates.
+            ordered = sorted(items, key=lambda item: (item[1] not in ICON_PROMPTS, item[3]))
+            recs = _download_batch_and_extract(ordered[:36], os.path.join(staging_root, f"val_{name}"))
+            replay_val.extend(sorted(recs, key=lambda r: (r["label"] not in ICON_PROMPTS, record_key(r)))[:12])
+        for cat in dict.fromkeys((*SKETCH_PROMPTS, *QUICKDRAW_CATEGORIES[:8])):
+            replay_val.extend(_stream_quickdraw_batch(cat, limit=2))
+    def fitting(records):
+        return [r for r in dedupe(records) if fit_tokens(r, v2_tok, max_seq) is not None]
+    replay_val = fitting(replay_val)
+    replay_train = fitting(replay_train)
+    val_keys = {record_key(r) for r in replay_val}
+    val_groups = {name: [r for r in replay_val if r["source"] == name] for name in sources[1:]}
+    if any(not group for group in val_groups.values()):
+        raise RuntimeError("Fixed validation lacks a source; retry when all datasets are reachable")
+    print("Fixed validation counts:", {name: len(group) for name, group in val_groups.items()}, flush=True)
+    # Order is a function of the source catalog, not of restored augmentation RNG.
+    svg_order = {s: np.random.default_rng(seed).permutation(len(items)) for s, items in catalogs.items()}
     stream_cycle = ["openmoji", "openpeeps", "twemoji", "quickdraw"]
     if "rng_state" in saved:
         rng.bit_generator.state = saved["rng_state"]
@@ -320,6 +364,7 @@ def train_kaggle_v2(
             "batch_step": batch_step,
             "steps_per_batch": steps_per_batch,
             "best_val": best_val,
+            "curriculum_version": curriculum_version,
             "replay_train": replay_train,
             "replay_val": replay_val,
             "rng_state": rng.bit_generator.state,
@@ -332,15 +377,19 @@ def train_kaggle_v2(
         torch.save(state, latest_pt + ".tmp")
         os.replace(latest_pt + ".tmp", latest_pt)
 
-    def make_batch(pool, n_b, b_rng, augment=True):
+    def make_batch(pool, n_b, b_rng, augment=True, exact=False):
         xs, ys, ctxs, srcs = [], [], [], []
-        for _ in range(n_b):
-            rec = pool[int(b_rng.integers(len(pool)))]
+        for j in range(n_b):
+            rec = pool[j] if exact else balanced_pick(pool, b_rng)
             st_use = _augment_styled(rec["styled"], b_rng) if augment else rec["styled"]
             toks = v2_tok.encode_styled(st_use)
+            if len(toks) > max_seq - 2:
+                toks = fit_tokens(rec, v2_tok, max_seq)
+            if toks is None or len(toks) == 0:
+                raise RuntimeError(f"Unusable training record {record_key(rec)}")
             x = torch.full((max_seq,), v2_tok.PAD, dtype=torch.long)
             y = torch.full((max_seq,), P.IGNORE_INDEX, dtype=torch.long)
-            n = min(len(toks), max_seq - 2)
+            n = len(toks)
             x[0] = v2_tok.BOS
             x[1 : n + 1] = torch.from_numpy(toks[:n])
             x[n + 1] = v2_tok.END
@@ -355,6 +404,77 @@ def train_kaggle_v2(
         t_len = min(max_seq, max(non_pad + 1, 8))
         return xb[:, :t_len], torch.stack(ctxs), yb[:, :t_len], torch.tensor(srcs, dtype=torch.long)
 
+    def evaluate(generate=False, eval_step=None):
+        model.eval()
+        losses = {}
+        with torch.inference_mode():
+            for name, group in val_groups.items():
+                total, tokens = 0., 0
+                for start in range(0, len(group), batch_size):
+                    part = group[start:start+batch_size]
+                    vx, vc, vy, vs = make_batch(part, len(part), np.random.default_rng(7), augment=False, exact=True)
+                    count_tokens = int((vy != P.IGNORE_INDEX).sum())
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        _, loss = model(vx.to(dev), vc.to(dev), targets=vy.to(dev), source=vs.to(dev))
+                    total += float(loss) * count_tokens
+                    tokens += count_tokens
+                losses[name] = total / tokens
+            mean_loss = float(np.mean(list(losses.values())))
+            if not generate:
+                return mean_loss, None
+            sample = benchmark_sample(val_groups)
+            ctx = torch.stack([torch.from_numpy(lbl_enc.encode(r["label"])) for r in sample]).to(dev)
+            src = torch.tensor([sources.index(r["source"]) for r in sample], device=dev)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                generated = model.generate(torch.full((len(sample), 1), v2_tok.BOS, device=dev, dtype=torch.long),
+                    ctx, max_seq - 1, temperature=.5, top_k=8, end_token=v2_tok.END,
+                    pad_token=v2_tok.PAD, source=src, generator=torch.Generator(device=dev).manual_seed(5))
+            rows, drawings = [], []
+            for rec, out in zip(sample, generated.cpu().numpy()):
+                gen = out[1:]
+                ends = np.flatnonzero(gen == v2_tok.END)
+                done = bool(len(ends))
+                gen = gen[:ends[0]] if done else gen
+                styled = v2_tok.decode_styled(gen[gen < v2_tok.PAD])
+                gt = [p for p, *_ in rec["styled"]]
+                pred = [p for p, *_ in styled if len(p) >= 2]
+                pred_pts = S.to_points(pred) if pred else np.zeros((0, 3), np.float32)
+                score, reason = V.score_rollout_visual(pred_pts, S.to_points(gt), gen, done, S.ink_length(gt), len(gt))
+                rows.append({"source": rec["source"], "prompt": rec["label"], "reference": rec["id"],
+                             "score": score, "ended": done, "issue": reason})
+                drawings.extend([rec["styled"], styled])
+            metrics = {}
+            for name in val_groups:
+                part = [r for r in rows if r["source"] == name]
+                metrics[name] = {"count": len(part), "visual_proxy": float(np.mean([r["score"] for r in part])),
+                                 "completion_rate": float(np.mean([r["ended"] for r in part]))}
+            visual = float(np.mean([m["visual_proxy"] for m in metrics.values()]))
+            completion = float(np.mean([m["completion_rate"] for m in metrics.values()]))
+            combined = mean_loss + (1 - visual) + .5 * (1 - completion)
+            report = {"step": global_step if eval_step is None else eval_step, "curriculum_version": curriculum_version,
+                      "val_loss": losses, "macro_loss": mean_loss, "visual_proxy": visual,
+                      "completion_rate": completion, "selection_score": combined,
+                      "by_source": metrics, "samples": rows}
+            print("Fixed generated evaluation:", json.dumps(report), flush=True)
+            save_v2_svg(drawings, 2, os.path.join(out_dir, "evaluation.svg"))
+            with open(os.path.join(out_dir, "evaluation.json"), "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=2)
+            return mean_loss, combined
+
+    # Compare the previous best export with the new protocol before changing it.
+    # Preserve the previous best weights if a new candidate is worse.
+    if migrated and os.path.isfile(best_pt) and not L.has_lora(model):
+        training_weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        prior = torch.load(best_pt, map_location="cpu", weights_only=False)
+        model.load_state_dict(prior["model"])
+        _, best_val = evaluate(generate=True, eval_step=prior.get("step"))
+        for ext in ("json", "svg"):
+            shutil.copy2(os.path.join(out_dir, f"evaluation.{ext}"), os.path.join(out_dir, f"best-evaluation.{ext}"))
+            shutil.copy2(os.path.join(out_dir, f"evaluation.{ext}"), os.path.join(out_dir, f"baseline-evaluation.{ext}"))
+        model.load_state_dict(training_weights)
+        del training_weights, prior
+        print(f"Previous best checkpoint benchmark: {best_val:.4f}", flush=True)
+
     t_start = time.time()
     batch_indices = count(start_batch) if deadline is not None else range(start_batch, batches)
     for b_idx in batch_indices:
@@ -367,10 +487,14 @@ def train_kaggle_v2(
         if batch_step:
             recs = []
             print(f"Resuming batch {b_idx + 1} from step {batch_step}", flush=True)
+        elif src_name == CHAR_SOURCE:
+            recs = character_batch(cycle + 1, batch_items)
+            print(f"\n=== Batch {b_idx + 1} [full-body characters]: {len(recs)} original pose-labelled drawings ===", flush=True)
         elif src_name == "quickdraw":
             cat = QUICKDRAW_CATEGORIES[cycle % len(QUICKDRAW_CATEGORIES)]
             print(f"\n=== Batch {b_idx + 1}/{batches} [quickdraw:{cat}] ===", flush=True)
-            recs = _stream_quickdraw_batch(cat, limit=max(batch_items * 2, 40))
+            recs = _stream_quickdraw_batch(cat, limit=max(batch_items * 2, 40),
+                                            offset=8 + ((cycle // len(QUICKDRAW_CATEGORIES)) % 32) * max(batch_items * 2, 40))
         else:
             items = catalogs[src_name]
             ord_arr = svg_order[src_name]
@@ -383,17 +507,21 @@ def train_kaggle_v2(
         if not recs and not batch_step:
             print(f"  [skip] Batch {b_idx + 1} extracted 0 drawings ({time.time() - t_dl:.1f}s)", flush=True)
             continue
-        for k, r in enumerate(recs):
-            (replay_val if k % 8 == 0 and len(recs) > 1 else replay_train).append(r)
-        if len(replay_train) > replay_max:
-            replay_train = replay_train[-replay_max:]
-        if len(replay_val) > 120:
-            replay_val = replay_val[-120:]
-        if not replay_val:
-            replay_val = replay_train[:4]
+        incoming = [r for r in fitting(recs) if record_key(r) not in val_keys]
+        if recs and not incoming:
+            print("  [skip] No complete training sequences fit the token budget", flush=True)
+            continue
+        replay_train = dedupe(replay_train + incoming)
+        # Per-source replay quotas prevent a busy stream from evicting other skills.
+        limit = max(1, replay_max // (len(sources) - 1))
+        replay_train = [r for name in sources[1:] for r in
+                        [r for r in replay_train if r["source"] == name][-limit:]]
+        if not replay_train:
+            continue
         print(f"  Extracted {len(recs)} V2 drawings in {time.time() - t_dl:.1f}s | replay={len(replay_train)}/{len(replay_val)}", flush=True)
 
-        ref_inks = [S.ink_length([p for p, *_ in r["styled"] if len(p) >= 2]) for r in replay_train[-30:]]
+        src_pool = [r for r in replay_train if r["source"] == src_name]
+        ref_inks = [S.ink_length([p for p, *_ in r["styled"] if len(p) >= 2]) for r in src_pool[-30:]]
         ref_ink = float(np.mean(ref_inks)) if ref_inks else 1.0
         src_id = sources.index(src_name)
 
@@ -417,9 +545,9 @@ def train_kaggle_v2(
                     loss = loss + 0.15 * spatial_head(out[2].float(), y >= 0, gt_canvas)
 
             # Warmup-gated 2D visual-advantage shaping
-            if global_step >= penalty_warmup and global_step % 15 == 0:
+            if src_pool and global_step >= penalty_warmup and global_step % 15 == 0:
                 pen_loss, m_list = _v2_mistake_penalty(
-                    model, replay_train, v2_tok, lbl_enc, dev, ref_ink,
+                    model, src_pool, v2_tok, lbl_enc, dev, ref_ink,
                     src_id=src_id, n_rollouts=2, penalty_weight=penalty_weight, tracker=tracker,
                 )
                 if m_list:
@@ -448,21 +576,18 @@ def train_kaggle_v2(
 
             time_up = deadline is not None and time.monotonic() >= deadline
             if time_up or s % max(steps_per_batch // 2, 1) == 0 or s == steps_per_batch:
-                model.eval()
-                with torch.inference_mode():
-                    vx, vctx, vy, vsrc = make_batch(replay_val, min(len(replay_val), batch_size), np.random.default_rng(7), augment=False)
-                    with torch.amp.autocast("cuda", enabled=use_amp):
-                        _, vloss = model(vx.to(dev), vctx.to(dev), targets=vy.to(dev), source=vsrc.to(dev))
-                    val_l = float(vloss.item())
+                check_samples = time_up or not np.isfinite(best_val) or (b_idx % 10 == 0 and s == steps_per_batch)
+                val_l, combined = evaluate(generate=check_samples)
                 model.train()
-
                 tag = ""
-                if val_l < best_val:
-                    best_val = val_l
+                if combined is not None and combined < best_val:
+                    best_val = combined
                     P.save_checkpoint(best_pt, model.cpu(), asdict(data_cfg), merges, step=global_step, sources=sources)
                     model.to(dev)
                     _export_v2_npz(best_pt, best_npz, bits=6 if mcfg.n_embd >= 512 else 8)
-                    tag = " | SAVED_BEST"
+                    shutil.copy2(os.path.join(out_dir, "evaluation.json"), os.path.join(out_dir, "best-evaluation.json"))
+                    shutil.copy2(os.path.join(out_dir, "evaluation.svg"), os.path.join(out_dir, "best-evaluation.svg"))
+                    tag = " | SAVED_BEST (fixed loss + visual proxy)"
 
                 batch_done = s == steps_per_batch
                 save_latest(b_idx + int(batch_done), 0 if batch_done else s)
@@ -491,11 +616,11 @@ def main():
     ap.add_argument("--batches", type=int, default=120)
     ap.add_argument("--batch_items", type=int, default=24)
     ap.add_argument("--steps_per_batch", type=int, default=150)
-    ap.add_argument("--batch_size", type=int, default=32)
+    ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--n_layer", type=int, default=8)
     ap.add_argument("--n_head", type=int, default=8)
     ap.add_argument("--n_embd", type=int, default=256)
-    ap.add_argument("--max_seq", type=int, default=384)
+    ap.add_argument("--max_seq", type=int, default=640)
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--penalty_weight", type=float, default=0.02)
     ap.add_argument("--resume", default=None, help="Path to ckpt_latest.pt to resume across Kaggle sessions")
