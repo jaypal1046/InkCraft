@@ -49,7 +49,7 @@ from tools.comic_v2 import (
 )
 from tools.kaggle_curriculum import (CHAR_SOURCE, character_batch, character_holdout,
     svg_holdout, record_key, dedupe, fit_tokens, balanced_pick, benchmark_sample,
-    SKETCH_PROMPTS, ICON_PROMPTS)
+    trim_replay, timed_lr_multiplier, SKETCH_PROMPTS, ICON_PROMPTS)
 
 QUICKDRAW_CATEGORIES = [
     "cat", "dog", "lion", "bear", "rabbit", "tiger", "elephant",
@@ -133,7 +133,7 @@ def train_kaggle_v2(
     grid=0.0125,
     lr=6e-4,
     penalty_weight=0.02,
-    replay_max=1200,
+    replay_max=3600,
     resume_path=None,
     from_sketch=None,
     use_lora=True,
@@ -147,7 +147,8 @@ def train_kaggle_v2(
     max_seconds=None,
     require_cuda=False,
 ):
-    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
+    session_start = time.monotonic()
+    deadline = session_start + max_seconds if max_seconds is not None else None
     os.makedirs(out_dir, exist_ok=True)
     staging_root = os.path.join(out_dir, "_staging")
     dev = P.resolve_device("auto")
@@ -512,10 +513,9 @@ def train_kaggle_v2(
             print("  [skip] No complete training sequences fit the token budget", flush=True)
             continue
         replay_train = dedupe(replay_train + incoming)
-        # Per-source replay quotas prevent a busy stream from evicting other skills.
+        # Keep label diversity per source so busy streams never evict older categories.
         limit = max(1, replay_max // (len(sources) - 1))
-        replay_train = [r for name in sources[1:] for r in
-                        [r for r in replay_train if r["source"] == name][-limit:]]
+        replay_train = trim_replay(replay_train, sources[1:], limit)
         if not replay_train:
             continue
         print(f"  Extracted {len(recs)} V2 drawings in {time.time() - t_dl:.1f}s | replay={len(replay_train)}/{len(replay_val)}", flush=True)
@@ -560,7 +560,8 @@ def train_kaggle_v2(
                 scaler.unscale_(opt)
             params = [p for p in model.parameters() if p.requires_grad] + (list(spatial_head.parameters()) if spatial_head else [])
             torch.nn.utils.clip_grad_norm_(params, 1.0)
-            mult = (min(1.0, (global_step + 1) / train_cfg.warmup) if deadline is not None
+            mult = (timed_lr_multiplier(global_step, train_cfg.warmup, time.monotonic() - session_start, max_seconds)
+                    if deadline is not None
                     else P.lr_multiplier(global_step, train_cfg))
             for opt in optimizers:
                 for g in opt.param_groups:
@@ -597,7 +598,7 @@ def train_kaggle_v2(
                 mistakes_seen.clear()
                 print(
                     f"  step {s}/{steps_per_batch} (total {global_step}, {elapsed_m:.1f}m) | "
-                    f"train={loss.item():.4f} val={val_l:.4f}{pen_str}{tag}",
+                    f"train={loss.item():.4f} val={val_l:.4f} lr={lr * mult:.2e}{pen_str}{tag}",
                     flush=True,
                 )
             if time_up:
@@ -623,6 +624,7 @@ def main():
     ap.add_argument("--max_seq", type=int, default=640)
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--penalty_weight", type=float, default=0.02)
+    ap.add_argument("--replay_max", type=int, default=3600, help="Total label-balanced replay buffer size across sources")
     ap.add_argument("--resume", default=None, help="Path to ckpt_latest.pt to resume across Kaggle sessions")
     ap.add_argument("--from_sketch", default=None, help="Optional sketch.pt checkpoint to adapt via LoRA/QLoRA")
     ap.add_argument("--lora", action=argparse.BooleanOptionalAction, default=True)
@@ -651,6 +653,7 @@ def main():
         max_seq=args.max_seq,
         lr=args.lr,
         penalty_weight=args.penalty_weight,
+        replay_max=args.replay_max,
         resume_path=args.resume,
         from_sketch=args.from_sketch,
         use_lora=args.lora or args.qlora,

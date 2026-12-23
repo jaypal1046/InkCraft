@@ -1,5 +1,6 @@
 """Original, pose-labelled full-body curriculum and stable source splits."""
 import hashlib
+import math
 import numpy as np
 
 from tools.comic_v2 import (SHAPE_FILL_STROKE, SHAPE_STROKE, TECH_MED,
@@ -135,8 +136,8 @@ def fit_tokens(record, tokenizer, max_seq):
     return tokens if 0 < len(tokens) <= max_seq - 2 else None
 
 
-def balanced_pick(pool, rng, character_weight=.5):
-    """Maintain character coverage while sharing the rest across all other sources."""
+def balanced_pick(pool, rng, character_weight=.25):
+    """Balance character rigs equally with the other sources by default."""
     groups = {}
     for rec in pool:
         groups.setdefault(rec["source"], []).append(rec)
@@ -146,3 +147,47 @@ def balanced_pick(pool, rng, character_weight=.5):
     else:
         group = groups[sorted(groups)[int(rng.integers(len(groups)))]]
     return group[int(rng.integers(len(group)))]
+
+
+def trim_replay(records, sources, per_source):
+    """Keep up to `per_source` records per source using label-balanced recency."""
+    per_source = max(1, int(per_source))
+    kept = []
+    for src in sources:
+        by_label = {}
+        for rec in records:
+            if rec["source"] != src:
+                continue
+            by_label.setdefault(rec["label"], []).append(rec)
+        if not by_label:
+            continue
+        labels = sorted(by_label)
+        chosen = []
+        depth = 1
+        while len(chosen) < per_source:
+            added = False
+            for label in labels:
+                bucket = by_label[label]
+                if depth <= len(bucket):
+                    chosen.append(bucket[-depth])
+                    added = True
+                    if len(chosen) >= per_source:
+                        break
+            if not added:
+                break
+            depth += 1
+        kept.extend(reversed(chosen))
+    return kept
+
+
+def timed_lr_multiplier(step, warmup, elapsed_s, max_seconds, decay_start=0.70, min_mult=0.15):
+    """Warm up initially, hold steady, then cosine-decay over the end of a timed session."""
+    warm = min(1.0, (step + 1) / max(1, warmup))
+    if not max_seconds or max_seconds <= 0:
+        return warm
+    frac = max(0.0, min(1.0, elapsed_s / max_seconds))
+    if frac <= decay_start:
+        return warm
+    progress = (frac - decay_start) / max(1e-9, 1.0 - decay_start)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return warm * (min_mult + (1.0 - min_mult) * cosine)

@@ -1,7 +1,7 @@
 import numpy as np
 from tools.kaggle_curriculum import (
     CHAR_SOURCE, POSES, ICON_PROMPTS, SKETCH_PROMPTS, character_batch, character_holdout,
-    fit_tokens, svg_holdout, benchmark_sample
+    fit_tokens, svg_holdout, benchmark_sample, balanced_pick, trim_replay, timed_lr_multiplier
 )
 from tools.comic_v2 import V2Tokenizer, save_v2_svg
 from tools.auto_train_v2 import _flatten_svg_path, parse_colored_svg
@@ -40,3 +40,26 @@ def test_benchmark_prompt_coverage_and_stability():
     reversed_samples = benchmark_sample({name: records[::-1] for name, records in groups.items()})
     assert [r["id"] for r in samples] == [r["id"] for r in reversed_samples]
     assert svg_holdout(("url", "grinning face", "openmoji", "1F600"))
+
+
+def test_balanced_pick_replay_and_timed_lr():
+    sources = ["openmoji", CHAR_SOURCE, "twemoji", "quickdraw"]
+    pool = [{"source": s, "label": f"{s}_0", "id": f"{s}_0"} for s in sources]
+    rng = np.random.default_rng(0)
+    picks = [balanced_pick(pool, rng)["source"] for _ in range(4000)]
+    counts = {s: picks.count(s) for s in sources}
+    assert all(850 <= counts[s] <= 1150 for s in sources), counts
+
+    # FIFO slicing would evict 'house'/'tree' after 60 'cat' items; trim_replay keeps every label.
+    qd = ([{"source": "quickdraw", "label": "house", "id": f"h{i}"} for i in range(5)]
+          + [{"source": "quickdraw", "label": "tree", "id": f"t{i}"} for i in range(5)]
+          + [{"source": "quickdraw", "label": "cat", "id": f"c{i}"} for i in range(60)])
+    kept = trim_replay(qd, ["quickdraw"], per_source=12)
+    assert len(kept) == 12
+    assert {r["label"] for r in kept} == {"house", "tree", "cat"}
+
+    assert timed_lr_multiplier(0, 100, 0, 1000) < 0.05
+    assert timed_lr_multiplier(500, 100, 500, 1000) == 1.0
+    mid = timed_lr_multiplier(500, 100, 850, 1000)
+    end = timed_lr_multiplier(500, 100, 1000, 1000)
+    assert 0.15 < mid < 1.0 and abs(end - 0.15) < 1e-9
