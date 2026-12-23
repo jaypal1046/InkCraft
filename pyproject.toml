@@ -1,6 +1,6 @@
 [project]
 name = "inkcraft"
-version = "0.2.0"
+version = "0.0.1+1"
 description = "A compact stroke transformer and C++ comic engine: it writes by hand, draws colored art, and composes comics"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.9"
@@ -15,7 +15,7 @@ interp = ["umap-learn", "scipy"]
 eval = ["transformers", "Pillow>=10.1"]
 
 [tool.setuptools]
-py-modules = ["inkcraft", "graves", "polar", "strokes", "vectors", "utils"]
+py-modules = ["inkcraft", "graves", "polar", "strokes", "vectors", "utils", "lora", "vision"]
 
 [build-system]
 requires = ["setuptools>=61"]

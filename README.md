@@ -50,33 +50,42 @@ All outputs default to `out/`.
 
 ---
 
-## Training From Scratch on Kaggle GPU (30 hrs/week)
+## Automatic Kaggle GPU Training (up to 30 hrs/week)
 
-Run [tools/kaggle_train_v2.py](tools/kaggle_train_v2.py) in a Kaggle notebook with GPU enabled (`T4` / `P100`):
+The [GitHub Actions workflow](.github/workflows/kaggle-training.yml) submits four private Kaggle T4 GPU jobs per week. Jobs are scheduled for Monday, Tuesday, Thursday and Saturday at 01:17 India time. Each job has a 7-hour-30-minute Kaggle limit and asks the trainer to finish around 7 hours 10 minutes, leaving time to save outputs. GitHub only submits the job. Kaggle runs it even when your PC is off. GPU availability, queue times, and your remaining Kaggle quota affect actual training time.
+
+1. Generate an API token in [Kaggle account settings](https://www.kaggle.com/settings). Confirm your account can select a T4 GPU.
+2. In your GitHub repository, open **Settings → Secrets and variables → Actions**. Add the repository secret `KAGGLE_API_TOKEN` and the repository variable `KAGGLE_OWNER` with your Kaggle username.
+3. Put the workflow and its source files on the GitHub default branch. Open **Actions → Kaggle training → Run workflow** to submit a separate five-minute GPU test. Check the `inkcraft-training-smoke` run on Kaggle. It should complete with `ckpt_latest.pt` and `inkcraft_v2_best.npz` in its Output tab.
+4. Set the repository variable `KAGGLE_TRAINING_ENABLED` to `true` after the test passes. To start immediately, select **production** under **Run workflow**. A manual production run uses your Kaggle quota. Set the variable to `false` to pause future scheduled submissions. In an inactive public repository, GitHub can disable the schedule after 60 days without activity.
+
+The first production job starts a new InkCraft V2 run. Before each new job, the launcher copies the preceding successful job's outputs to the private `inkcraft-v2-checkpoints` Kaggle dataset. The next job resumes from `ckpt_latest.pt`, including the optimizer and progress through the current batch. If a job fails, the next scheduled job uses the last checkpoint that reached the dataset. Get the most recent export from **Output** on the `inkcraft-weekly-training` Kaggle run. Use `inkcraft_v2_best.npz` for local C++ inference.
+
+To launch a time-limited run manually from a Kaggle environment with the source files, Internet access and a T4 GPU:
 
 ```bash
-python tools/kaggle_train_v2.py --out /kaggle/working/inkcraft_v2 --batches 120 --batch_items 24 --steps_per_batch 150 --batch_size 32
+python tools/kaggle_train_v2.py --require-cuda --max-seconds 25800 --out /kaggle/working/inkcraft_v2
 ```
 
-- Automatically streams batches from **OpenMoji**, **Open-Peeps**, **Twemoji**, and **QuickDraw** and deletes raw files after each batch.
-- Uses CUDA mixed precision (`float16`) and **always-on mistake penalization**.
-- Saves `ckpt_latest.pt` after each eval so you can resume seamlessly across weekly sessions:
-
-```bash
-python tools/kaggle_train_v2.py --out /kaggle/working/inkcraft_v2 --resume /kaggle/working/inkcraft_v2/ckpt_latest.pt
-```
-
-- Download `/kaggle/working/inkcraft_v2/inkcraft_v2_best.npz` and run it locally with `.\inference\cpp\inkcraft.exe`.
+For a manual resume, add `--resume /path/to/ckpt_latest.pt`. Copy the matching best-model exports into the output directory if you want to keep them when a resumed run scores lower.
 
 ---
 
 ## Custom Character Training & Tests
 
-```powershell
-# Pack B/W comic image grids or SVGs -> closed-loop training with quality pointers
-python tools/train_character.py pack-img --image sheet.jpg --rows 3 --cols 3 --out data/characters/cast.sketch.parquet
-python -u tools/train_character.py loop --data data/characters/cast.sketch.parquet --penalize --out out/cast
+Run the local checks from the project root with `python -m pip install -e .`. Start with a few clean line-art SVGs in `data/hero_check/`. Use absolute `M`/`L` paths or polylines, with transforms applied. The packer uses the filename as the prompt, so `standing_front_001.svg` becomes `standing front`.
 
-# Run test suite
+```powershell
+python tools/train_character.py pack --svg_dir data/hero_check --out out/hero_check/hero.sketch.parquet
+python tools/train_character.py inspect --data out/hero_check/hero.sketch.parquet --overfit --grid 0.015 --max_seq_length 512 --preview out/hero_check/reference.svg
+python -u tools/train_character.py train --data out/hero_check/hero.sketch.parquet --overfit --grid 0.015 --max_seq_length 512 --steps 300 --batch_size 2 --out out/hero_check
+python tools/train_character.py test --model out/hero_check/characters.npz --source hero --prompts "standing front|standing side" --seed 5 --n 1 --out out/hero_check/generated.svg
+```
+
+Compare `reference.svg` with `generated.svg` before scaling up. Adjust the prompt list to match your drawings. The overfit run learns all supplied examples with augmentation and holdout disabled. Its output checks whether the model can learn the targets. To measure generalization on a larger dataset, run `loop` with separate original drawings held out for validation.
+
+Kaggle's existing `inkcraft_v2_best.npz` is an optional Format 3 inference baseline. Keep `ckpt_latest.pt` if you want to resume that V2 experiment. The local line-art workflow can start from scratch with the commands above.
+
+```powershell
 python -m pytest
 ```
