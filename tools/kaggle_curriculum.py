@@ -9,6 +9,9 @@ from tools.comic_v2 import (SHAPE_FILL_STROKE, SHAPE_STROKE, TECH_MED,
 # Keep the existing checkpoint's source ID, but replace the atom-only data.
 CHAR_SOURCE = "openpeeps"
 POSES = ("standing", "walking", "jumping", "crouching", "running", "waving")
+EXTRA_POSES = ("sitting", "pointing", "cheering", "punching")
+TRAIN_POSES = POSES + EXTRA_POSES
+EXPRESSIONS = ("smile", "neutral", "happy", "determined")
 SKETCH_PROMPTS = ("cat", "dog", "owl", "house", "tree")
 ICON_PROMPTS = ("grinning face", "sun", "red apple", "cat face", "dog face")
 POSE_JOINTS = {
@@ -18,10 +21,14 @@ POSE_JOINTS = {
     "crouching": ((-24, 47, -33, 52), (24, 47, 33, 52), (-28, 58, -18, 77), (28, 58, 18, 77)),
     "running": ((-26, 40, -35, 28), (22, 47, 33, 58), (-30, 68, -44, 82), (25, 68, 40, 66)),
     "waving": ((-22, 48, -23, 64), (26, 28, 31, 12), (-10, 76, -13, 97), (11, 77, 13, 97)),
+    "sitting": ((-22, 48, -18, 60), (22, 48, 18, 60), (-20, 67, -23, 87), (20, 67, 23, 87)),
+    "pointing": ((-21, 48, -22, 65), (28, 33, 46, 31), (-12, 76, -15, 97), (12, 76, 16, 97)),
+    "cheering": ((-25, 24, -31, 8), (25, 24, 31, 8), (-18, 76, -24, 96), (18, 76, 24, 96)),
+    "punching": ((-30, 44, -22, 31), (28, 34, 45, 36), (-22, 75, -34, 95), (22, 74, 30, 96)),
 }
 
 
-def character(identity, pose, variant=0):
+def character(identity, pose, variant=0, expression="smile"):
     """Original cartoon human rig; the same identity keeps proportions/colors across poses."""
     if pose not in POSE_JOINTS:
         raise ValueError(pose)
@@ -34,7 +41,7 @@ def character(identity, pose, variant=0):
     hair = int(rng.choice([0, 10, 11]))
     hair_style = int(rng.integers(3))
     jitter = np.random.default_rng([identity, variant, 771])
-    body_y = 9 if pose == "crouching" else 0
+    body_y = 9 if pose == "crouching" else 7 if pose == "sitting" else 0
     hip_y = 57 + body_y
     drawing = []
 
@@ -82,15 +89,29 @@ def character(identity, pose, variant=0):
               (14*h,y+2*h),(10*h,y-4*h),(-10*h,y-4*h)], hair)
     for x in (-5*h, 5*h):
         poly([(x,y),(x,y+2.3*h)], 0, False)
-    poly([(-3*h,y+6*h),(0,y+7.3*h),(3*h,y+6*h)], 0, False)
+    if expression == "neutral":
+        poly([(-3*h,y+6.5*h),(3*h,y+6.5*h)], 0, False)
+    elif expression == "happy":
+        poly([(-4*h,y+5.8*h),(0,y+8.4*h),(4*h,y+5.8*h)], 0, False)
+    elif expression == "determined":
+        poly([(-7.2*h,y-2.5*h),(-2.8*h,y-1.2*h)], 0, False)
+        poly([(7.2*h,y-2.5*h),(2.8*h,y-1.2*h)], 0, False)
+        poly([(-3*h,y+7.2*h),(0,y+6.0*h),(3*h,y+7.2*h)], 0, False)
+    else:
+        poly([(-3*h,y+6*h),(0,y+7.3*h),(3*h,y+6*h)], 0, False)
     return {"id": f"rig_{identity}_{pose}_{variant}", "identity": identity,
             "label": pose, "source": CHAR_SOURCE, "styled": _normalize_styled(drawing)}
 
 
-def character_batch(cycle, size):
-    """Each identity is drawn in every pose before moving on to the next."""
-    return [character(cycle * size + i // len(POSES), POSES[i % len(POSES)], cycle)
-            for i in range(size)]
+def character_batch(cycle, size, poses=POSES):
+    """Each identity is drawn across poses before moving on to the next."""
+    items = []
+    for i in range(size):
+        identity = cycle * size + i // len(poses)
+        pose = poses[i % len(poses)]
+        expr = EXPRESSIONS[int((identity + cycle) % len(EXPRESSIONS))] if poses is not POSES else "smile"
+        items.append(character(identity, pose, cycle, expression=expr))
+    return items
 
 
 def character_holdout():

@@ -49,7 +49,7 @@ from tools.comic_v2 import (
 )
 from tools.kaggle_curriculum import (CHAR_SOURCE, character_batch, character_holdout,
     svg_holdout, record_key, dedupe, fit_tokens, balanced_pick, benchmark_sample,
-    trim_replay, timed_lr_multiplier, SKETCH_PROMPTS, ICON_PROMPTS)
+    trim_replay, timed_lr_multiplier, TRAIN_POSES, SKETCH_PROMPTS, ICON_PROMPTS)
 
 QUICKDRAW_CATEGORIES = [
     "cat", "dog", "lion", "bear", "rabbit", "tiger", "elephant",
@@ -489,7 +489,7 @@ def train_kaggle_v2(
             recs = []
             print(f"Resuming batch {b_idx + 1} from step {batch_step}", flush=True)
         elif src_name == CHAR_SOURCE:
-            recs = character_batch(cycle + 1, batch_items)
+            recs = character_batch(cycle + 1, batch_items, poses=TRAIN_POSES)
             print(f"\n=== Batch {b_idx + 1} [full-body characters]: {len(recs)} original pose-labelled drawings ===", flush=True)
         elif src_name == "quickdraw":
             cat = QUICKDRAW_CATEGORIES[cycle % len(QUICKDRAW_CATEGORIES)]

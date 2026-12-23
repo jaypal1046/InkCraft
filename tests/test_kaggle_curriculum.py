@@ -1,8 +1,10 @@
 import numpy as np
 from tools.kaggle_curriculum import (
-    CHAR_SOURCE, POSES, ICON_PROMPTS, SKETCH_PROMPTS, character_batch, character_holdout,
-    fit_tokens, svg_holdout, benchmark_sample, balanced_pick, trim_replay, timed_lr_multiplier
+    CHAR_SOURCE, POSES, TRAIN_POSES, EXPRESSIONS, ICON_PROMPTS, SKETCH_PROMPTS,
+    character, character_batch, character_holdout, fit_tokens, svg_holdout,
+    benchmark_sample, balanced_pick, trim_replay, timed_lr_multiplier
 )
+from vision import score_rollout_visual
 from tools.comic_v2 import V2Tokenizer, save_v2_svg
 from tools.auto_train_v2 import _flatten_svg_path, parse_colored_svg
 
@@ -63,3 +65,24 @@ def test_balanced_pick_replay_and_timed_lr():
     mid = timed_lr_multiplier(500, 100, 850, 1000)
     end = timed_lr_multiplier(500, 100, 1000, 1000)
     assert 0.15 < mid < 1.0 and abs(end - 0.15) < 1e-9
+
+
+def test_extra_poses_expressions_and_spike_penalty():
+    tok = V2Tokenizer(grid=.0125, merges=[])
+    recs = character_batch(1, 20, poses=TRAIN_POSES)
+    assert {r["label"] for r in recs} == set(TRAIN_POSES)
+    # Unmerged base tokens are ~2.5x longer than merged Round 4 tokens (274-317); check compact output.
+    base_smile = len(tok.encode_styled(character(42, "pointing", expression="smile")["styled"]))
+    for expr in EXPRESSIONS:
+        r = character(42, "pointing", expression=expr)
+        assert 0 < len(tok.encode_styled(r["styled"])) <= base_smile + 80
+    # Holdout stays on original 6 benchmark poses only.
+    assert {r["label"] for r in character_holdout()} == set(POSES)
+
+    # Normal drawing stays inside [0, 1]; exploding spike is flagged out_of_bounds.
+    clean = np.array([[0.1, 0.1, 0.0], [0.9, 0.9, 1.0], [0.1, 0.9, 0.0], [0.9, 0.1, 1.0]], dtype=np.float32)
+    spike = np.array([[0.1, 0.1, 0.0], [0.5, 4.5, 1.0], [0.1, 0.9, 0.0], [0.9, 0.1, 1.0]], dtype=np.float32)
+    s_clean, r_clean = score_rollout_visual(clean, clean, np.array([1, 2, 3, 4]), True, 2.5, 2)
+    s_spike, r_spike = score_rollout_visual(spike, clean, np.array([1, 2, 3, 4]), True, 2.5, 2)
+    assert r_clean != "out_of_bounds"
+    assert r_spike == "out_of_bounds" and s_spike < s_clean * 0.6

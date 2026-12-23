@@ -316,7 +316,9 @@ def score_rollout_visual(
     """Score a generated rollout in [0, 1] using 2D silhouette overlap, completion, and stroke sanity."""
     stks = S.to_strokes(gen_points) if len(gen_points) else []
     ink = S.ink_length(stks) if stks else 0.0
-    span = np.ptp(np.concatenate(stks), axis=0) if stks else np.zeros(2)
+    all_xy = np.concatenate(stks, axis=0) if stks else np.zeros((0, 2), dtype=np.float32)
+    span = np.ptp(all_xy, axis=0) if len(all_xy) else np.zeros(2)
+    out_of_bounds = bool(stks and (all_xy.min() < -0.25 or all_xy.max() > 1.25 or float(span.max()) > 1.35))
 
     stutter, run = False, 1
     for j in range(1, len(gen_tokens)):
@@ -330,6 +332,8 @@ def score_rollout_visual(
         reason = "incomplete"
     elif not stks or span[0] < 0.08 or span[1] < 0.08:
         reason = "collapsed"
+    elif out_of_bounds:
+        reason = "out_of_bounds"
     elif ink < 0.45 * ref_ink:
         reason = "too_sparse"
     elif ink > 2.0 * ref_ink or (ref_strokes > 0 and len(stks) > 2.2 * ref_strokes):
@@ -346,6 +350,8 @@ def score_rollout_visual(
         + 0.45 * iou
         + 0.15 * ink_score
     )
+    if out_of_bounds:
+        score *= 0.4
     if stutter:
         score *= 0.5
     return float(np.clip(score, 0.0, 1.0)), reason
