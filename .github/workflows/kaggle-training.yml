@@ -2,8 +2,8 @@ name: Kaggle training
 
 on:
   schedule:
-    # Mon, Tue, Thu and Sat at 01:17 IST (previous day in UTC).
-    - cron: '47 19 * * 0,1,3,5'
+    # Daily at 01:17 IST (previous day in UTC).
+    - cron: '47 19 * * *'
   workflow_dispatch:
     inputs:
       mode:

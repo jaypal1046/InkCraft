@@ -52,7 +52,7 @@ All outputs default to `out/`.
 
 ## Automatic Kaggle GPU Training (up to 30 hrs/week)
 
-The [GitHub Actions workflow](.github/workflows/kaggle-training.yml) submits four private Kaggle T4 GPU jobs per week. Jobs are scheduled for Monday, Tuesday, Thursday and Saturday at 01:17 India time. Each job has a 7-hour-30-minute Kaggle limit and asks the trainer to finish around 7 hours 10 minutes, leaving time to save outputs. GitHub only submits the job. Kaggle runs it even when your PC is off. GPU availability, queue times, and your remaining Kaggle quota affect actual training time.
+The [GitHub Actions workflow](.github/workflows/kaggle-training.yml) submits one private Kaggle T4 GPU job per day (seven per week) at 01:17 India time. Each job has a 4-hour-5-minute Kaggle limit and asks the trainer to finish around 3 hours 50 minutes, leaving time to save outputs while staying under the 30-hour weekly quota. GitHub only submits the job. Kaggle runs it even when your PC is off. GPU availability, queue times, and your remaining Kaggle quota affect actual training time.
 
 1. Generate an API token in [Kaggle account settings](https://www.kaggle.com/settings). Confirm your account can select a T4 GPU.
 2. In your GitHub repository, open **Settings → Secrets and variables → Actions**. Add the repository secret `KAGGLE_API_TOKEN` and the repository variable `KAGGLE_OWNER` with your Kaggle username.
@@ -64,7 +64,7 @@ The first production job starts a new InkCraft V2 run. Before each new job, the 
 To launch a time-limited run manually from a Kaggle environment with the source files, Internet access and a T4 GPU:
 
 ```bash
-python tools/kaggle_train_v2.py --require-cuda --max-seconds 25800 --out /kaggle/working/inkcraft_v2
+python tools/kaggle_train_v2.py --require-cuda --max-seconds 13800 --out /kaggle/working/inkcraft_v2
 ```
 
 For a manual resume, add `--resume /path/to/ckpt_latest.pt`. Copy the matching best-model exports into the output directory if you want to keep them when a resumed run scores lower.

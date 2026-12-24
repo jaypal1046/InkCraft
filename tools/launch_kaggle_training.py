@@ -88,7 +88,7 @@ def build_kernel(folder, kernel, title, dataset, smoke):
             source.write(path, path.relative_to(ROOT).as_posix())
 
     payload = base64.b64encode(buffer.getvalue()).decode("ascii")
-    seconds = "240" if smoke else "25800"
+    seconds = "240" if smoke else "13800"
     folder.mkdir()
     (folder / "train.py").write_text(f'''import base64
 import io
@@ -172,7 +172,7 @@ def main():
         folder = work / "kernel"
         build_kernel(folder, kernel, title, checkpoint, args.smoke)
         print(cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4",
-                  "--timeout", "300" if args.smoke else "27000"))
+                  "--timeout", "300" if args.smoke else "14700"))
         print(f"Monitor https://www.kaggle.com/code/{kernel}")
 
 
