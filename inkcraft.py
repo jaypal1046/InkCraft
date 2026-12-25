@@ -1096,12 +1096,8 @@ class InkTransformer(nn.Module):
         head_dim = self.cfg.n_embd // self.cfg.n_head
         rotary = (pen_rotary_tables(torch.arange(T, device=idx.device), pen_xy, head_dim) if self.cfg.pen_rotary
                   else rotary_tables(T, head_dim, idx.device))
-        res = self.logits(
-            self.embed(idx, pen_xy),
-            *self.encode_context(context, source, ref_image=ref_image, canvas_image=canvas_image),
-            rotary,
-            return_hidden=return_hidden,
-        )
+        c, ctx_mask = self.encode_context(context, source, ref_image=ref_image, canvas_image=canvas_image)
+        res = self.logits(self.embed(idx, pen_xy), c, ctx_mask, rotary, return_hidden=return_hidden)
         logits, hidden = res if return_hidden else (res, None)
         loss = None
         if targets is not None:
