@@ -164,7 +164,7 @@ def main():
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", owner):
         parser.error("Set KAGGLE_OWNER to your Kaggle username")
 
-    slug = "inkcraft-image-gen-smoke" if args.smoke else "inkcraft-image-gen"
+    slug = "inkcraft-imagegen-smoke" if args.smoke else "inkcraft-imagegen"
     title = "InkCraft ImageGen Smoke" if args.smoke else "InkCraft ImageGen"
     kernel = f"{owner}/{slug}"
     raw_status = cli("kernels", "status", kernel, allow_missing=True)
