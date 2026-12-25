@@ -142,6 +142,7 @@ def train_kaggle_v2(
     lora_alpha=16.0,
     adapt_bytes=True,
     cnn_loss=True,
+    siglip_eval=False,
     print_every=10,
     seed=0,
     max_seconds=None,
@@ -306,6 +307,7 @@ def train_kaggle_v2(
         global_step, best_val, start_batch = 0, float("inf"), 0
 
     visual_loss_fn = V.SoftVisualLoss(canvas_size=48).to(dev) if cnn_loss else None
+    siglip_scorer = V.SiglipVisualScorer() if siglip_eval else None
     tracker = V.VisualAdvantageTracker()
     penalty_warmup = max(60, total_steps // 10)
     print(
@@ -430,13 +432,14 @@ def train_kaggle_v2(
                 generated = model.generate(torch.full((len(sample), 1), v2_tok.BOS, device=dev, dtype=torch.long),
                     ctx, max_seq - 1, temperature=.5, top_k=8, end_token=v2_tok.END,
                     pad_token=v2_tok.PAD, source=src, generator=torch.Generator(device=dev).manual_seed(5))
-            rows, drawings = [], []
+            rows, drawings, pred_styleds = [], [], []
             for rec, out in zip(sample, generated.cpu().numpy()):
                 gen = out[1:]
                 ends = np.flatnonzero(gen == v2_tok.END)
                 done = bool(len(ends))
                 gen = gen[:ends[0]] if done else gen
                 styled = v2_tok.decode_styled(gen[gen < v2_tok.PAD])
+                pred_styleds.append(styled)
                 gt = [p for p, *_ in rec["styled"]]
                 pred = [p for p, *_ in styled if len(p) >= 2]
                 pred_pts = S.to_points(pred) if pred else np.zeros((0, 3), np.float32)
@@ -444,6 +447,21 @@ def train_kaggle_v2(
                 rows.append({"source": rec["source"], "prompt": rec["label"], "reference": rec["id"],
                              "score": score, "ended": done, "issue": reason})
                 drawings.extend([rec["styled"], styled])
+            siglip_summary = None
+            if siglip_scorer is not None:
+                try:
+                    sem = siglip_scorer.score_drawings(
+                        pred_styleds, [r["label"] for r in sample], [r["styled"] for r in sample]
+                    )
+                    for row, s in zip(rows, sem):
+                        row["siglip_text"] = s["text_sim"]
+                        row["siglip_ref"] = s["ref_sim"]
+                    siglip_summary = {
+                        "text_sim": float(np.mean([s["text_sim"] for s in sem])),
+                        "ref_sim": float(np.mean([s["ref_sim"] for s in sem if s["ref_sim"] is not None])),
+                    }
+                except Exception as exc:
+                    print(f"  [warn] SigLIP eval skipped: {exc}", flush=True)
             metrics = {}
             for name in val_groups:
                 part = [r for r in rows if r["source"] == name]
@@ -452,10 +470,14 @@ def train_kaggle_v2(
             visual = float(np.mean([m["visual_proxy"] for m in metrics.values()]))
             completion = float(np.mean([m["completion_rate"] for m in metrics.values()]))
             combined = mean_loss + (1 - visual) + .5 * (1 - completion)
+            if siglip_summary is not None:
+                combined += 0.25 * (1.0 - max(0.0, siglip_summary["text_sim"]))
             report = {"step": global_step if eval_step is None else eval_step, "curriculum_version": curriculum_version,
                       "val_loss": losses, "macro_loss": mean_loss, "visual_proxy": visual,
                       "completion_rate": completion, "selection_score": combined,
                       "by_source": metrics, "samples": rows}
+            if siglip_summary is not None:
+                report["siglip"] = siglip_summary
             print("Fixed generated evaluation:", json.dumps(report), flush=True)
             save_v2_svg(drawings, 2, os.path.join(out_dir, "evaluation.svg"))
             with open(os.path.join(out_dir, "evaluation.json"), "w", encoding="utf-8") as f:
@@ -539,7 +561,11 @@ def train_kaggle_v2(
                 out = model(x, ctx, targets=y, source=src, return_hidden=(spatial_head is not None))
                 logits, loss = out[0], out[1]
             if visual_loss_fn is not None:
-                v_loss, gt_canvas = visual_loss_fn(logits, x, y, model.pen_deltas, down_id=P.DOWN, up_id=P.UP, geo_weight=0.06, raster_weight=0.20)
+                v_loss, gt_canvas = visual_loss_fn(
+                    logits, x, y, model.pen_deltas,
+                    down_id=P.DOWN, up_id=P.UP, geo_weight=0.06, raster_weight=0.20,
+                    style_base=v2_tok.style_base,
+                )
                 loss = loss + v_loss
                 if spatial_head is not None:
                     loss = loss + 0.15 * spatial_head(out[2].float(), y >= 0, gt_canvas)
@@ -634,6 +660,7 @@ def main():
     ap.add_argument("--lora_alpha", type=float, default=16.0)
     ap.add_argument("--adapt_bytes", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--cnn_loss", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--siglip-eval", action="store_true", help="Score generated RGB drawings with SigLIP during evaluation")
     ap.add_argument("--print_every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-seconds", type=int, help="Keep training until this many seconds have elapsed")
@@ -662,6 +689,7 @@ def main():
         lora_alpha=args.lora_alpha,
         adapt_bytes=args.adapt_bytes,
         cnn_loss=args.cnn_loss,
+        siglip_eval=args.siglip_eval,
         print_every=args.print_every,
         seed=args.seed,
         max_seconds=args.max_seconds,

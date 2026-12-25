@@ -796,7 +796,11 @@ def auto_stream_train(
             out = model(x, ctx, targets=y, source=src, return_hidden=(spatial_head is not None))
             logits, loss = out[0], out[1]
             if visual_loss_fn is not None:
-                v_loss, gt_canvas = visual_loss_fn(logits, x, y, model.pen_deltas, down_id=P.DOWN, up_id=P.UP, geo_weight=0.06, raster_weight=0.20)
+                v_loss, gt_canvas = visual_loss_fn(
+                    logits, x, y, model.pen_deltas,
+                    down_id=P.DOWN, up_id=P.UP, geo_weight=0.06, raster_weight=0.20,
+                    style_base=v2_tok.style_base,
+                )
                 loss = loss + v_loss
                 if spatial_head is not None:
                     loss = loss + 0.15 * spatial_head(out[2], y >= 0, gt_canvas)

@@ -338,3 +338,83 @@ def test_kaggle_train_v2_cpu_smoke(tmp_path, monkeypatch, capsys):
     assert (out_dir / "baseline-evaluation.json").exists()
     assert (out_dir / "best-evaluation.json").exists()
 
+
+def test_rasterize_points_channels_and_styled_rgb():
+    from tools.comic_v2 import PALETTE, SHAPE_FILL_STROKE, SHAPE_STROKE, TECH_BOLD, _normalize_styled
+
+    assert list(V.PALETTE_RGB) == [rgb for _, rgb in PALETTE]
+    pts = P.centred(_house())
+    r2 = V.rasterize_points_np(pts, size=32, channels=2)
+    r3 = V.rasterize_points_np(pts, size=32, channels=3)
+    assert r2.shape == (2, 32, 32) and r3.shape == (3, 32, 32)
+    assert np.allclose(r2, r3[:2])
+
+    # Filled red square should produce red pixels on a white background
+    styled = _normalize_styled([
+        (_house()[0], TECH_BOLD, SHAPE_FILL_STROKE, 5),
+        (_house()[1], TECH_BOLD, SHAPE_STROKE, 6),
+    ])
+    rgb = V.rasterize_styled_rgb(styled, size=64)
+    assert rgb.shape == (64, 64, 3) and rgb.dtype == np.uint8
+    assert (rgb[0, 0] == np.array([255, 255, 255])).all()
+    red_px = (rgb[..., 0] > 200) & (rgb[..., 1] < 120) & (rgb[..., 2] < 120)
+    assert red_px.sum() > 50
+
+
+def test_soft_visual_loss_global_and_v2_color_style_gradients():
+    from tools.comic_v2 import SHAPE_FILL_STROKE, TECH_BOLD, V2Tokenizer, _normalize_styled
+
+    v2_tok = V2Tokenizer(grid=0.02)
+    styled = _normalize_styled([(_house()[0], TECH_BOLD, SHAPE_FILL_STROKE, 5)])  # red
+    toks = v2_tok.encode_styled(styled)
+    x = torch.tensor([[v2_tok.BOS, *toks]])
+    y = torch.tensor([[*toks, v2_tok.END]])
+    pen_deltas = torch.as_tensor(v2_tok.token_deltas())
+    vis_fn = V.SoftVisualLoss(canvas_size=32)
+
+    logits = torch.randn(1, x.size(1), v2_tok.vocab_size, requires_grad=True)
+    v_loss, gt_canvas = vis_fn(
+        logits, x, y, pen_deltas, down_id=P.DOWN, up_id=P.UP, style_base=v2_tok.style_base
+    )
+    v_loss.backward()
+    assert torch.isfinite(v_loss) and gt_canvas.shape == (1, 1, 32, 32)
+    sb = v2_tok.style_base
+    assert logits.grad[..., :P.DOWN].abs().sum() > 0
+    assert logits.grad[..., sb : sb + 4].abs().sum() > 0
+    assert logits.grad[..., sb + 4 : sb + 7].abs().sum() > 0
+    assert logits.grad[..., sb + 7 : sb + 19].abs().sum() > 0
+
+    # Predicting orange (11) for red (5) should have lower RGB style loss than blue (6)
+    def loss_with_color(col_idx):
+        lg = torch.full((1, x.size(1), v2_tok.vocab_size), -6.0)
+        for t_i in range(x.size(1)):
+            lg[0, t_i, y[0, t_i]] = 6.0
+        col_pos = int((y[0] == sb + 7 + 5).nonzero()[0].item())
+        lg[0, col_pos, sb + 7 + 5] = -6.0
+        lg[0, col_pos, sb + 7 + col_idx] = 6.0
+        val, _ = vis_fn(lg, x, y, pen_deltas, down_id=P.DOWN, up_id=P.UP, style_base=sb, style_weight=0.5)
+        return val.item()
+
+    assert loss_with_color(11) < loss_with_color(6)
+
+
+def test_siglip_visual_scorer_with_mock_encoder():
+    from tools.comic_v2 import SHAPE_FILL_STROKE, TECH_BOLD, _normalize_styled
+
+    class FakeEnc:
+        def rgb_images(self, imgs):
+            # Unit vector derived from mean normalized RGB of each rendered drawing
+            vecs = np.stack([img.mean(axis=(0, 1)) for img in imgs], axis=0).astype(np.float32)
+            return vecs / np.linalg.norm(vecs, axis=-1, keepdims=True)
+
+        def texts(self, prompts):
+            return np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(prompts), 1))
+
+    red_sq = _normalize_styled([(_house()[0], TECH_BOLD, SHAPE_FILL_STROKE, 5)])
+    blue_sq = _normalize_styled([(_house()[0], TECH_BOLD, SHAPE_FILL_STROKE, 6)])
+    scorer = V.SiglipVisualScorer(encoder=FakeEnc(), size=64)
+    res = scorer.score_drawings([red_sq, blue_sq], ["red house", "blue house"], [red_sq, red_sq])
+    assert len(res) == 2
+    assert res[0]["ref_sim"] > 0.999
+    assert res[0]["text_sim"] > res[1]["text_sim"]
+
