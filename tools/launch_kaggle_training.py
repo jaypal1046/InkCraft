@@ -79,7 +79,7 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists):
     raise RuntimeError("Checkpoint dataset did not expose the uploaded run marker in time")
 
 
-def build_kernel(folder, kernel, title, dataset, smoke):
+def build_kernel(folder, kernel, title, dataset, smoke, max_seconds=None, timeout=None):
     # Bundle only runtime source so Kaggle can run the exact checked-out revision.
     buffer = io.BytesIO()
     runtime_dirs = [ROOT, ROOT / "tools", ROOT / "inference"]
@@ -88,7 +88,7 @@ def build_kernel(folder, kernel, title, dataset, smoke):
             source.write(path, path.relative_to(ROOT).as_posix())
 
     payload = base64.b64encode(buffer.getvalue()).decode("ascii")
-    seconds = "240" if smoke else "13800"
+    seconds = "240" if smoke else str(int(max_seconds) if max_seconds is not None else 13800)
     folder.mkdir()
     (folder / "train.py").write_text(f'''import base64
 import io
@@ -145,7 +145,15 @@ for name in {(*OUTPUT_FILES[:-1], *EVALUATION_FILES)!r}:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="Use a separate 5-minute GPU notebook")
+    parser.add_argument("--max-seconds", type=int, default=None, help="Override production training seconds (default 13800)")
+    parser.add_argument("--timeout", type=int, default=None, help="Override production Kaggle hard timeout seconds (default 14700)")
     args = parser.parse_args()
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        parser.error("--max-seconds must be positive")
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    if args.max_seconds is not None and args.timeout is not None and args.timeout <= args.max_seconds:
+        parser.error("--timeout must be greater than --max-seconds")
     owner = os.environ.get("KAGGLE_OWNER", "").strip().lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", owner):
         parser.error("Set KAGGLE_OWNER to your Kaggle username")
@@ -181,9 +189,10 @@ def main():
                 print("No completed checkpoint exists yet. Starting a fresh session.")
 
         folder = work / "kernel"
-        build_kernel(folder, kernel, title, checkpoint, args.smoke)
+        build_kernel(folder, kernel, title, checkpoint, args.smoke, max_seconds=args.max_seconds, timeout=args.timeout)
+        run_timeout = "300" if args.smoke else str(int(args.timeout) if args.timeout is not None else 14700)
         print(cli("kernels", "push", "-p", str(folder), "--accelerator", "NvidiaTeslaT4",
-                  "--timeout", "300" if args.smoke else "14700"))
+                  "--timeout", run_timeout))
         print(f"Monitor https://www.kaggle.com/code/{kernel}")
 
 

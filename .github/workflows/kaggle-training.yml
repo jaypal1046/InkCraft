@@ -13,6 +13,14 @@ on:
         options:
           - smoke
           - production
+      max_seconds:
+        description: Optional training duration override in seconds (blank = default 13800s)
+        type: string
+        default: ''
+      timeout:
+        description: Optional Kaggle hard timeout override in seconds (blank = default 14700s)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -39,4 +47,11 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke'
         run: python tools/launch_kaggle_training.py --smoke
       - if: github.event_name == 'schedule' || inputs.mode == 'production'
-        run: python tools/launch_kaggle_training.py
+        env:
+          INPUT_MAX_SECONDS: ${{ inputs.max_seconds }}
+          INPUT_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          args=()
+          if [ -n "$INPUT_MAX_SECONDS" ]; then args+=(--max-seconds "$INPUT_MAX_SECONDS"); fi
+          if [ -n "$INPUT_TIMEOUT" ]; then args+=(--timeout "$INPUT_TIMEOUT"); fi
+          python tools/launch_kaggle_training.py "${args[@]}"
