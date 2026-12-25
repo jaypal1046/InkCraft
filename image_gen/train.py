@@ -327,6 +327,7 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--sample-every", type=int, default=250)
     ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--print-every", type=int, default=20)
     ap.add_argument("--resume", default=None)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
@@ -336,7 +337,7 @@ def main():
         steps=args.steps, max_seconds=args.max_seconds, hidden_size=args.hidden_size,
         depth=args.depth, num_heads=args.num_heads, patch_size=args.patch_size,
         lr=args.lr, sample_every=args.sample_every, save_every=args.save_every,
-        resume_path=args.resume, seed=args.seed,
+        print_every=args.print_every, resume_path=args.resume, seed=args.seed,
     )
 
 
