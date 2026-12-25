@@ -207,7 +207,6 @@ def train_image_gen(
                 )
             imgs = vae.decode(lat)
             save_image_grid(imgs, eval_prompts, os.path.join(out_dir, "samples.png"), cols=4)
-            save_image_grid(imgs, eval_prompts, os.path.join(out_dir, f"samples_{step_num:06d}.png"), cols=4)
             siglip_sim = None
             per_prompt = None
             if hasattr(text_enc, "encode_images"):
