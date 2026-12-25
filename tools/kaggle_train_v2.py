@@ -195,6 +195,7 @@ def train_kaggle_v2(
     cnn_loss=True,
     siglip_eval=False,
     eval_guidance=None,
+    eval_seeds=(5, 19),
     print_every=10,
     seed=0,
     max_seconds=None,
@@ -557,38 +558,49 @@ def train_kaggle_v2(
             src = torch.tensor([sources.index(r["source"]) for r in sample], device=dev)
             guidance = (2.0 if data_cfg.label_drop > 0 else 1.0) if eval_guidance is None else float(eval_guidance)
             blank = torch.from_numpy(lbl_enc.encode(""))[None].to(dev) if guidance != 1.0 else None
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                generated = model.generate(torch.full((len(sample), 1), v2_tok.BOS, device=dev, dtype=torch.long),
-                    ctx, max_seq - 1, temperature=.5, top_k=8, end_token=v2_tok.END,
-                    pad_token=v2_tok.PAD, source=src, guidance=guidance, blank=blank,
-                    generator=torch.Generator(device=dev).manual_seed(5))
+            seeds = tuple(int(s) for s in (eval_seeds or (5,)))
             rows, drawings, pred_styleds = [], [], []
-            for rec, out in zip(sample, generated.cpu().numpy()):
-                gen = out[1:]
-                ends = np.flatnonzero(gen == v2_tok.END)
-                done = bool(len(ends))
-                gen = gen[:ends[0]] if done else gen
-                styled = v2_tok.decode_styled(gen[gen < v2_tok.PAD])
-                pred_styleds.append(styled)
-                gt = [p for p, *_ in rec["styled"]]
-                pred = [p for p, *_ in styled if len(p) >= 2]
-                pred_pts = S.to_points(pred) if pred else np.zeros((0, 3), np.float32)
-                score, reason = V.score_rollout_visual(pred_pts, S.to_points(gt), gen, done, S.ink_length(gt), len(gt))
-                rows.append({"source": rec["source"], "prompt": rec["label"], "reference": rec["id"],
-                             "score": score, "ended": done, "issue": reason})
-                drawings.extend([rec["styled"], styled])
+            for seed_idx, ev_seed in enumerate(seeds):
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    generated = model.generate(torch.full((len(sample), 1), v2_tok.BOS, device=dev, dtype=torch.long),
+                        ctx, max_seq - 1, temperature=.5, top_k=8, end_token=v2_tok.END,
+                        pad_token=v2_tok.PAD, source=src, guidance=guidance, blank=blank,
+                        generator=torch.Generator(device=dev).manual_seed(ev_seed))
+                seed_styleds = []
+                for rec, out in zip(sample, generated.cpu().numpy()):
+                    gen = out[1:]
+                    ends = np.flatnonzero(gen == v2_tok.END)
+                    done = bool(len(ends))
+                    gen = gen[:ends[0]] if done else gen
+                    styled = v2_tok.decode_styled(gen[gen < v2_tok.PAD])
+                    seed_styleds.append(styled)
+                    gt = [p for p, *_ in rec["styled"]]
+                    pred = [p for p, *_ in styled if len(p) >= 2]
+                    pred_pts = S.to_points(pred) if pred else np.zeros((0, 3), np.float32)
+                    score, reason = V.score_rollout_visual(pred_pts, S.to_points(gt), gen, done, S.ink_length(gt), len(gt))
+                    rows.append({"source": rec["source"], "prompt": rec["label"], "reference": rec["id"],
+                                 "seed": ev_seed, "score": score, "ended": done, "issue": reason})
+                    if seed_idx == 0:
+                        drawings.extend([rec["styled"], styled])
+                pred_styleds.append(seed_styleds)
             siglip_summary = None
             if siglip_scorer is not None:
                 try:
-                    sem = siglip_scorer.score_drawings(
-                        pred_styleds, [r["label"] for r in sample], [r["styled"] for r in sample]
-                    )
-                    for row, s in zip(rows, sem):
-                        row["siglip_text"] = s["text_sim"]
-                        row["siglip_ref"] = s["ref_sim"]
+                    t_sims, r_sims = [], []
+                    for seed_idx, seed_styleds in enumerate(pred_styleds):
+                        sem = siglip_scorer.score_drawings(
+                            seed_styleds, [r["label"] for r in sample], [r["styled"] for r in sample]
+                        )
+                        offset = seed_idx * len(sample)
+                        for j, s in enumerate(sem):
+                            rows[offset + j]["siglip_text"] = s["text_sim"]
+                            rows[offset + j]["siglip_ref"] = s["ref_sim"]
+                            t_sims.append(s["text_sim"])
+                            if s["ref_sim"] is not None:
+                                r_sims.append(s["ref_sim"])
                     siglip_summary = {
-                        "text_sim": float(np.mean([s["text_sim"] for s in sem])),
-                        "ref_sim": float(np.mean([s["ref_sim"] for s in sem if s["ref_sim"] is not None])),
+                        "text_sim": float(np.mean(t_sims)),
+                        "ref_sim": float(np.mean(r_sims)) if r_sims else None,
                     }
                 except Exception as exc:
                     print(f"  [warn] SigLIP eval skipped: {exc}", flush=True)
@@ -603,7 +615,7 @@ def train_kaggle_v2(
             report = {"step": global_step if eval_step is None else eval_step, "curriculum_version": curriculum_version,
                       "val_loss": losses, "macro_loss": mean_loss, "visual_proxy": visual,
                       "completion_rate": completion, "selection_score": combined, "guidance": guidance,
-                      "by_source": metrics, "samples": rows}
+                      "seeds": list(seeds), "by_source": metrics, "samples": rows}
             if siglip_summary is not None:
                 report["siglip"] = siglip_summary
             print("Fixed generated evaluation:", json.dumps(report), flush=True)
@@ -618,6 +630,7 @@ def train_kaggle_v2(
                 "completion_rate": round(completion, 5),
                 "selection_score": round(combined, 5),
                 "guidance": guidance,
+                "seeds": list(seeds),
                 **({"siglip": siglip_summary} if siglip_summary is not None else {}),
             })
             return mean_loss, combined
@@ -852,6 +865,7 @@ def main():
     ap.add_argument("--cnn_loss", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--siglip-eval", action="store_true", help="Score generated RGB drawings with SigLIP during evaluation")
     ap.add_argument("--eval-guidance", type=float, default=None, help="CFG guidance scale for generated eval (default 2.0 when label_drop > 0)")
+    ap.add_argument("--eval-seeds", default="5,19", help="Comma-separated RNG seeds for generated eval averaging")
     ap.add_argument("--print_every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-seconds", type=int, help="Keep training until this many seconds have elapsed")
@@ -888,6 +902,7 @@ def main():
         cnn_loss=args.cnn_loss,
         siglip_eval=args.siglip_eval,
         eval_guidance=args.eval_guidance,
+        eval_seeds=tuple(int(s.strip()) for s in args.eval_seeds.split(",") if s.strip()) or (5,),
         print_every=args.print_every,
         seed=args.seed,
         max_seconds=args.max_seconds,
