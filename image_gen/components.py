@@ -200,6 +200,7 @@ def save_image_grid(images: list, prompts: list, out_path: str, cols: int = 4, p
         x = pad + c * (w + pad)
         y = pad + r * (h + label_h + pad)
         canvas.paste(img.convert("RGB"), (x, y))
-        label = (prompts[i] if i < len(prompts) else "")[:36]
+        max_chars = max(12, w // 7)
+        label = (prompts[i] if i < len(prompts) else "")[:max_chars]
         draw.text((x + 2, y + h + 4), label, fill=(30, 30, 35))
     canvas.save(out_path)
