@@ -520,11 +520,13 @@ def score_rollout_visual(
 
 
 class VisualAdvantageTracker:
-    """Centered advantage-based rollout scorer (only penalizes below-baseline mistakes after warmup)."""
+    """Centered advantage-based rollout shaper (rewards strong rollouts and penalizes mistakes safely)."""
 
-    def __init__(self, momentum: float = 0.9):
+    def __init__(self, momentum: float = 0.9, pos_margin: float = 0.05, neg_margin: float = 0.05):
         self.baseline = 0.45
         self.momentum = momentum
+        self.pos_margin = float(pos_margin)
+        self.neg_margin = float(neg_margin)
 
     def loss(
         self,
@@ -544,15 +546,20 @@ class VisualAdvantageTracker:
         advs = [float(np.clip(s - self.baseline, -0.5, 0.5)) for s in scores]
         self.baseline = self.momentum * self.baseline + (1.0 - self.momentum) * mean_s
 
-        # Only backpropagate through rollouts with meaningful negative advantage (mistakes)
-        bad_idx = [i for i, (a, r) in enumerate(zip(advs, reasons)) if a < -0.05 or r is not None]
-        if not bad_idx:
+        sel_idx, sel_advs = [], []
+        for i, (a, r) in enumerate(zip(advs, reasons)):
+            if a < -self.neg_margin or r is not None:
+                sel_idx.append(i)
+                sel_advs.append(min(a, -self.neg_margin) if r is not None else a)
+            elif a > self.pos_margin and r is None:
+                sel_idx.append(i)
+                sel_advs.append(a)
+        if not sel_idx:
             return None
 
-        sel_seqs = [seqs[i] for i in bad_idx]
-        sel_ctxs = [ctxs[i] for i in bad_idx]
-        sel_srcs = [srcs[i] for i in bad_idx]
-        sel_advs = [min(advs[i], -0.05) if reasons[i] is not None else advs[i] for i in bad_idx]
+        sel_seqs = [seqs[i] for i in sel_idx]
+        sel_ctxs = [ctxs[i] for i in sel_idx]
+        sel_srcs = [srcs[i] for i in sel_idx]
 
         dev = next(model.parameters()).device
         max_len = min(max(len(s) for s in sel_seqs), model.cfg.block_size + 1)
@@ -564,7 +571,7 @@ class VisualAdvantageTracker:
             y_b[b, :L] = s[1 : L + 1]
         ctx_b = torch.stack(sel_ctxs).to(dev)
         src_b = torch.tensor(sel_srcs, dtype=torch.long, device=dev)
-        ref_b = torch.stack([ref_imgs[i] for i in bad_idx]).to(dev) if ref_imgs is not None else None
+        ref_b = torch.stack([ref_imgs[i] for i in sel_idx]).to(dev) if ref_imgs is not None else None
 
         kwargs = {"source": src_b}
         if ref_b is not None:
@@ -572,14 +579,23 @@ class VisualAdvantageTracker:
         logits, _ = model(x_b, ctx_b, **kwargs)
         log_probs = F.log_softmax(logits, dim=-1)
         mask = y_b >= 0
+        denom = mask.sum(dim=1).clamp_min(1)
         tok_lp = log_probs.gather(-1, y_b.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+        seq_lp = (tok_lp * mask).sum(dim=1) / denom
 
-        # Target mistakes gently: focus on tail of incomplete sequences or high-confidence bad tokens
-        seq_lp = (tok_lp * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        # Bounded asymmetric shaping:
+        # - bad (adv < 0): push seq_lp down toward -4.0 (never drives logits to -inf)
+        # - good (adv > 0): push seq_lp up toward -0.15 (never over-sharpens / collapses)
         adv_t = torch.tensor(sel_advs, dtype=seq_lp.dtype, device=dev)
-        # Positive loss when seq_lp is high and adv_t is negative -> push down bad rollout likelihood safely
-        pen = (-adv_t * torch.clamp(seq_lp + 4.0, min=0.0)).mean()
-        return weight * pen
+        neg_term = torch.clamp(-adv_t, min=0.0) * torch.clamp(seq_lp + 4.0, min=0.0, max=4.0)
+        pos_term = torch.clamp(adv_t, min=0.0) * torch.clamp(-seq_lp - 0.15, min=0.0, max=4.0)
+
+        # Entropy floor guard to prevent degenerate repetitive loops during rollout shaping
+        ent = -(log_probs.exp() * log_probs).sum(dim=-1)
+        ent_mean = (ent * mask).sum(dim=1) / denom
+        ent_guard = 0.05 * torch.clamp(0.10 - ent_mean, min=0.0)
+
+        return weight * (neg_term + pos_term + ent_guard).mean()
 
 
 class SiglipVisualScorer:

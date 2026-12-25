@@ -423,3 +423,33 @@ def test_siglip_visual_scorer_with_mock_encoder():
     assert res[0]["ref_sim"] > 0.999
     assert res[0]["text_sim"] > res[1]["text_sim"]
 
+
+def test_visual_advantage_tracker_rewards_good_and_penalizes_bad():
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.cfg = type("Cfg", (), {"block_size": 16})()
+            self.logits = torch.nn.Parameter(torch.zeros(1, 3, 6))
+
+        def forward(self, x, ctx, source=None):
+            return self.logits.expand(x.size(0), -1, -1), None
+
+    seq = torch.tensor([0, 1, 2, 3])
+    ctx = torch.zeros(4)
+
+    # Strong clean rollout (score > baseline + margin, no issue) should increase target token log-probs.
+    m_good = TinyModel()
+    t_good = V.VisualAdvantageTracker()
+    loss_good = t_good.loss(m_good, [seq], [ctx], [1], [0.90], [None], pad_id=5, weight=0.1)
+    assert loss_good is not None and loss_good.item() > 0
+    loss_good.backward()
+    assert m_good.logits.grad[0, 0, 1].item() < 0  # gradient descent increases logit of token 1
+
+    # Bad rollout (reason set) should decrease target token log-probs.
+    m_bad = TinyModel()
+    t_bad = V.VisualAdvantageTracker()
+    loss_bad = t_bad.loss(m_bad, [seq], [ctx], [1], [0.20], ["stutter"], pad_id=5, weight=0.1)
+    assert loss_bad is not None and loss_bad.item() > 0
+    loss_bad.backward()
+    assert m_bad.logits.grad[0, 0, 1].item() > 0  # gradient descent decreases logit of token 1
+
