@@ -65,6 +65,9 @@ def test_balanced_pick_replay_and_timed_lr():
     mid = timed_lr_multiplier(500, 100, 850, 1000)
     end = timed_lr_multiplier(500, 100, 1000, 1000)
     assert 0.15 < mid < 1.0 and abs(end - 0.15) < 1e-9
+    # Cross-session global decay prevents resetting back to full peak LR on resume.
+    assert abs(timed_lr_multiplier(150_000, 100, 0, 1000, half_life_steps=150_000) - 0.5) < 1e-9
+    assert abs(timed_lr_multiplier(900_000, 100, 0, 1000, half_life_steps=150_000, floor_mult=0.25) - 0.25) < 1e-9
 
 
 def test_extra_poses_expressions_and_spike_penalty():
@@ -86,3 +89,11 @@ def test_extra_poses_expressions_and_spike_penalty():
     s_spike, r_spike = score_rollout_visual(spike, clean, np.array([1, 2, 3, 4]), True, 2.5, 2)
     assert r_clean != "out_of_bounds"
     assert r_spike == "out_of_bounds" and s_spike < s_clean * 0.6
+
+
+def test_quickdraw_categories_unique_and_expanded():
+    from tools.kaggle_train_v2 import QUICKDRAW_CATEGORIES
+
+    assert len(QUICKDRAW_CATEGORIES) >= 40
+    assert len(QUICKDRAW_CATEGORIES) == len(set(QUICKDRAW_CATEGORIES))
+    assert set(SKETCH_PROMPTS) <= set(QUICKDRAW_CATEGORIES)

@@ -201,14 +201,18 @@ def trim_replay(records, sources, per_source):
     return kept
 
 
-def timed_lr_multiplier(step, warmup, elapsed_s, max_seconds, decay_start=0.70, min_mult=0.15):
-    """Warm up initially, hold steady, then cosine-decay over the end of a timed session."""
+def timed_lr_multiplier(step, warmup, elapsed_s, max_seconds, decay_start=0.70, min_mult=0.15,
+                        half_life_steps=None, floor_mult=0.25):
+    """Warm up initially, decay gently across global steps, and cosine-decay at session end."""
     warm = min(1.0, (step + 1) / max(1, warmup))
+    global_mult = 1.0
+    if half_life_steps and half_life_steps > 0:
+        global_mult = max(float(floor_mult), 0.5 ** (max(0, step) / float(half_life_steps)))
     if not max_seconds or max_seconds <= 0:
-        return warm
+        return warm * global_mult
     frac = max(0.0, min(1.0, elapsed_s / max_seconds))
     if frac <= decay_start:
-        return warm
+        return warm * global_mult
     progress = (frac - decay_start) / max(1e-9, 1.0 - decay_start)
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return warm * (min_mult + (1.0 - min_mult) * cosine)
+    return warm * global_mult * (min_mult + (1.0 - min_mult) * cosine)

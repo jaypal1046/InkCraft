@@ -55,6 +55,11 @@ QUICKDRAW_CATEGORIES = [
     "cat", "dog", "lion", "bear", "rabbit", "tiger", "elephant",
     "owl", "frog", "penguin", "dragon", "castle", "tree", "house",
     "sword", "lightning", "cloud",
+    "bird", "fish", "horse", "monkey", "duck", "butterfly", "bee",
+    "spider", "shark", "whale", "turtle", "snake", "car", "bicycle",
+    "airplane", "boat", "train", "bus", "rocket", "sun", "moon",
+    "star", "mountain", "flower", "cactus", "apple", "crown", "hat",
+    "umbrella", "book", "chair",
 ]
 QUICKDRAW_URL = "https://storage.googleapis.com/quickdraw_dataset/full/simplified/{cat}.ndjson"
 
@@ -133,7 +138,13 @@ def train_kaggle_v2(
     grid=0.0125,
     lr=6e-4,
     penalty_weight=0.02,
-    replay_max=3600,
+    penalty_every=60,
+    replay_max=6000,
+    dropout=0.05,
+    pen_pos_jitter=4,
+    ema_decay=0.995,
+    ema_every=10,
+    lr_half_life=150_000,
     resume_path=None,
     from_sketch=None,
     use_lora=True,
@@ -203,7 +214,8 @@ def train_kaggle_v2(
         sources = list(saved.get("sources") or sources)
         v2_tok = V2Tokenizer(grid=grid, merges=merges)
         mcfg = P.ModelConfig(**saved["model_config"])
-        mcfg.pen_pos_jitter = 0
+        mcfg.pen_pos_jitter = pen_pos_jitter
+        mcfg.dropout = dropout
         # Rotary positions have no learned length-dependent weights; preserve all weights.
         max_seq = max(max_seq, data_cfg.max_seq_length)
         mcfg.block_size = data_cfg.max_seq_length = max_seq
@@ -295,7 +307,8 @@ def train_kaggle_v2(
         lbl_enc = P.Labels(data_cfg)
         mcfg = P.ModelConfig(
             n_layer=n_layer, n_head=n_head, n_embd=n_embd, n_sources=len(sources),
-            pen_rotary=True, pen_pos_jitter=0, vocab_size=v2_tok.vocab_size, block_size=max_seq,
+            pen_rotary=True, pen_pos_jitter=pen_pos_jitter, dropout=dropout,
+            vocab_size=v2_tok.vocab_size, block_size=max_seq,
             **lbl_enc.model_fields(),
         )
         model = P.InkTransformer(mcfg).to(dev)
@@ -351,8 +364,37 @@ def train_kaggle_v2(
     start_step = int(saved.get("batch_step", 0))
     if start_step and saved.get("steps_per_batch") != steps_per_batch:
         raise ValueError("Resume a partial batch with the same --steps_per_batch")
+    use_ema = ema_decay > 0 and not L.has_lora(model)
+    ema_state = None
+    ema_updates = 0
+    if use_ema:
+        raw_ema = saved.get("ema_model")
+        if raw_ema is not None:
+            ema_state = {
+                k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone()
+                for k, v in raw_ema.items()
+            }
+            ema_updates = int(saved.get("ema_updates", 0))
+        else:
+            ema_state = {
+                k: v.detach().float().cpu().clone() if v.is_floating_point() else v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
     initial_step = global_step
     del saved
+
+    def update_ema():
+        nonlocal ema_updates
+        if not use_ema:
+            return
+        ema_updates += 1
+        d = min(ema_decay ** ema_every, (1.0 + ema_updates) / (10.0 + ema_updates))
+        with torch.no_grad():
+            for k, v in model.state_dict().items():
+                if k in ema_state and ema_state[k].is_floating_point():
+                    ema_state[k].mul_(d).add_(v.detach().float().cpu(), alpha=1.0 - d)
+                else:
+                    ema_state[k] = v.detach().cpu().clone()
 
     def save_latest(batch_idx, batch_step):
         state = {
@@ -373,6 +415,9 @@ def train_kaggle_v2(
             "rng_state": rng.bit_generator.state,
             "scaler": scaler.state_dict(),
         }
+        if ema_state is not None:
+            state["ema_model"] = ema_state
+            state["ema_updates"] = ema_updates
         if lora_cfg is not None:
             state["lora_cfg"] = lora_cfg
         if spatial_head is not None:
@@ -515,7 +560,8 @@ def train_kaggle_v2(
             print(f"\n=== Batch {b_idx + 1} [full-body characters]: {len(recs)} original pose-labelled drawings ===", flush=True)
         elif src_name == "quickdraw":
             cat = QUICKDRAW_CATEGORIES[cycle % len(QUICKDRAW_CATEGORIES)]
-            print(f"\n=== Batch {b_idx + 1}/{batches} [quickdraw:{cat}] ===", flush=True)
+            b_label = f"{b_idx + 1}" if deadline is not None else f"{b_idx + 1}/{batches}"
+            print(f"\n=== Batch {b_label} [quickdraw:{cat}] ===", flush=True)
             recs = _stream_quickdraw_batch(cat, limit=max(batch_items * 2, 40),
                                             offset=8 + ((cycle // len(QUICKDRAW_CATEGORIES)) % 32) * max(batch_items * 2, 40))
         else:
@@ -524,7 +570,8 @@ def train_kaggle_v2(
             slots = max(1, (len(ord_arr) + batch_items - 1) // batch_items)
             cur = (cycle % slots) * batch_items
             slice_ix = ord_arr[cur : cur + batch_items]
-            print(f"\n=== Batch {b_idx + 1}/{batches} [{src_name}]: downloading {len(slice_ix)} SVGs -> deleting raw SVGs ===", flush=True)
+            b_label = f"{b_idx + 1}" if deadline is not None else f"{b_idx + 1}/{batches}"
+            print(f"\n=== Batch {b_label} [{src_name}]: downloading {len(slice_ix)} SVGs -> deleting raw SVGs ===", flush=True)
             recs = _download_batch_and_extract([items[int(k)] for k in slice_ix], os.path.join(staging_root, f"b{b_idx}"))
 
         if not recs and not batch_step:
@@ -571,7 +618,7 @@ def train_kaggle_v2(
                     loss = loss + 0.15 * spatial_head(out[2].float(), y >= 0, gt_canvas)
 
             # Warmup-gated 2D visual-advantage shaping
-            if src_pool and global_step >= penalty_warmup and global_step % 15 == 0:
+            if src_pool and penalty_every > 0 and global_step >= penalty_warmup and global_step % penalty_every == 0:
                 pen_loss, m_list = _v2_mistake_penalty(
                     model, src_pool, v2_tok, lbl_enc, dev, ref_ink,
                     src_id=src_id, n_rollouts=2, penalty_weight=penalty_weight, tracker=tracker,
@@ -586,7 +633,8 @@ def train_kaggle_v2(
                 scaler.unscale_(opt)
             params = [p for p in model.parameters() if p.requires_grad] + (list(spatial_head.parameters()) if spatial_head else [])
             torch.nn.utils.clip_grad_norm_(params, 1.0)
-            mult = (timed_lr_multiplier(global_step, train_cfg.warmup, time.monotonic() - session_start, max_seconds)
+            mult = (timed_lr_multiplier(global_step, train_cfg.warmup, time.monotonic() - session_start,
+                                        max_seconds, half_life_steps=lr_half_life)
                     if deadline is not None
                     else P.lr_multiplier(global_step, train_cfg))
             for opt in optimizers:
@@ -594,6 +642,8 @@ def train_kaggle_v2(
                     g["lr"] = g.get("initial_lr", lr) * mult
                 scaler.step(opt)
             scaler.update()
+            if ema_every > 0 and global_step % ema_every == 0:
+                update_ema()
 
             if s == 1 or (print_every > 0 and s % print_every == 0):
                 dt = time.time() - t_step
@@ -604,17 +654,26 @@ def train_kaggle_v2(
             time_up = deadline is not None and time.monotonic() >= deadline
             if time_up or s % max(steps_per_batch // 2, 1) == 0 or s == steps_per_batch:
                 check_samples = time_up or not np.isfinite(best_val) or (b_idx % 10 == 0 and s == steps_per_batch)
-                val_l, combined = evaluate(generate=check_samples)
+                backup = None
+                if ema_state is not None and ema_updates > 0:
+                    backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                    model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
+                try:
+                    val_l, combined = evaluate(generate=check_samples)
+                    tag = ""
+                    if combined is not None and combined < best_val:
+                        best_val = combined
+                        P.save_checkpoint(best_pt, model.cpu(), asdict(data_cfg), merges, step=global_step, sources=sources)
+                        model.to(dev)
+                        _export_v2_npz(best_pt, best_npz, bits=6 if mcfg.n_embd >= 512 else 8)
+                        shutil.copy2(os.path.join(out_dir, "evaluation.json"), os.path.join(out_dir, "best-evaluation.json"))
+                        shutil.copy2(os.path.join(out_dir, "evaluation.svg"), os.path.join(out_dir, "best-evaluation.svg"))
+                        tag = " | SAVED_BEST (fixed loss + visual proxy)"
+                finally:
+                    if backup is not None:
+                        model.load_state_dict(backup)
+                        del backup
                 model.train()
-                tag = ""
-                if combined is not None and combined < best_val:
-                    best_val = combined
-                    P.save_checkpoint(best_pt, model.cpu(), asdict(data_cfg), merges, step=global_step, sources=sources)
-                    model.to(dev)
-                    _export_v2_npz(best_pt, best_npz, bits=6 if mcfg.n_embd >= 512 else 8)
-                    shutil.copy2(os.path.join(out_dir, "evaluation.json"), os.path.join(out_dir, "best-evaluation.json"))
-                    shutil.copy2(os.path.join(out_dir, "evaluation.svg"), os.path.join(out_dir, "best-evaluation.svg"))
-                    tag = " | SAVED_BEST (fixed loss + visual proxy)"
 
                 batch_done = s == steps_per_batch
                 save_latest(b_idx + int(batch_done), 0 if batch_done else s)
@@ -650,7 +709,13 @@ def main():
     ap.add_argument("--max_seq", type=int, default=640)
     ap.add_argument("--lr", type=float, default=6e-4)
     ap.add_argument("--penalty_weight", type=float, default=0.02)
-    ap.add_argument("--replay_max", type=int, default=3600, help="Total label-balanced replay buffer size across sources")
+    ap.add_argument("--penalty_every", type=int, default=60, help="Run rollout mistake shaping every N steps (0 disables)")
+    ap.add_argument("--replay_max", type=int, default=6000, help="Total label-balanced replay buffer size across sources")
+    ap.add_argument("--dropout", type=float, default=0.05)
+    ap.add_argument("--pen_pos_jitter", type=int, default=4)
+    ap.add_argument("--ema_decay", type=float, default=0.995, help="EMA decay per step (0 disables)")
+    ap.add_argument("--ema_every", type=int, default=10)
+    ap.add_argument("--lr_half_life", type=int, default=150_000, help="Cross-session global LR half-life in steps (0 disables)")
     ap.add_argument("--resume", default=None, help="Path to ckpt_latest.pt to resume across Kaggle sessions")
     ap.add_argument("--from_sketch", default=None, help="Optional sketch.pt checkpoint to adapt via LoRA/QLoRA")
     ap.add_argument("--lora", action=argparse.BooleanOptionalAction, default=True)
@@ -680,7 +745,13 @@ def main():
         max_seq=args.max_seq,
         lr=args.lr,
         penalty_weight=args.penalty_weight,
+        penalty_every=args.penalty_every,
         replay_max=args.replay_max,
+        dropout=args.dropout,
+        pen_pos_jitter=args.pen_pos_jitter,
+        ema_decay=args.ema_decay,
+        ema_every=args.ema_every,
+        lr_half_life=args.lr_half_life,
         resume_path=args.resume,
         from_sketch=args.from_sketch,
         use_lora=args.lora or args.qlora,
