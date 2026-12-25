@@ -355,13 +355,16 @@ def parse_colored_svg(svg_path, max_strokes=None):
     return _normalize_styled(styled)
 
 
-def _augment_styled(styled, rng):
-    """Apply small geometric augmentations (scale, stretch, rotate, shift) to a V2 drawing."""
+def _augment_styled(styled, rng, allow_flip=False):
+    """Apply small geometric augmentations (optional h-flip, scale, stretch, rotate, shift) to a V2 drawing."""
     if not styled:
         return styled
+    flip = bool(allow_flip and rng.random() < 0.5)
     ang = rng.uniform(-0.14, 0.14)
     ca, sa = math.cos(ang), math.sin(ang)
     sx, sy = rng.uniform(0.90, 1.10), rng.uniform(0.90, 1.10)
+    if flip:
+        sx = -sx
     dx, dy = rng.uniform(-0.04, 0.04), rng.uniform(-0.04, 0.04)
     out = []
     for pts, tech, shape, color in styled:
@@ -383,7 +386,10 @@ def _fetch_bytes(url, timeout=12):
         return resp.read()
 
 
-def _load_openmoji_catalog(cache_path, groups=("animals-nature", "smileys-emotion", "objects", "travel-places")):
+def _load_openmoji_catalog(cache_path, groups=(
+    "animals-nature", "smileys-emotion", "objects", "travel-places",
+    "food-drink", "activities", "symbols",
+)):
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     if not os.path.exists(cache_path):
         print("Fetching OpenMoji catalog...", flush=True)

@@ -63,6 +63,15 @@ QUICKDRAW_CATEGORIES = [
     "umbrella", "book", "chair",
 ]
 QUICKDRAW_URL = "https://storage.googleapis.com/quickdraw_dataset/full/simplified/{cat}.ndjson"
+_FLIP_UNSAFE_WORDS = (
+    "left", "right", "arrow", "clock", "watch", "letter", "number",
+    "flag", "keycap", "sign", "button", "symbol", "o’clock", "thirty",
+)
+
+
+def _can_flip_label(label: str) -> bool:
+    low = (label or "").lower()
+    return not any(w in low for w in _FLIP_UNSAFE_WORDS)
 
 
 def _stream_quickdraw_batch(cat, limit=120, offset=0):
@@ -492,7 +501,8 @@ def train_kaggle_v2(
         xs, ys, ctxs, srcs = [], [], [], []
         for j in range(n_b):
             rec = pool[j] if exact else balanced_pick(pool, b_rng)
-            st_use = _augment_styled(rec["styled"], b_rng) if augment else rec["styled"]
+            allow_flip = augment and _can_flip_label(rec["label"])
+            st_use = _augment_styled(rec["styled"], b_rng, allow_flip=allow_flip) if augment else rec["styled"]
             toks = v2_tok.encode_styled(st_use)
             if len(toks) > max_seq - 2:
                 toks = fit_tokens(rec, v2_tok, max_seq)

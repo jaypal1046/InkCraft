@@ -97,3 +97,17 @@ def test_quickdraw_categories_unique_and_expanded():
     assert len(QUICKDRAW_CATEGORIES) >= 40
     assert len(QUICKDRAW_CATEGORIES) == len(set(QUICKDRAW_CATEGORIES))
     assert set(SKETCH_PROMPTS) <= set(QUICKDRAW_CATEGORIES)
+
+
+def test_augment_flip_and_label_guard():
+    from tools.auto_train_v2 import _augment_styled
+    from tools.kaggle_train_v2 import _can_flip_label
+
+    assert _can_flip_label("cat") and _can_flip_label("walking")
+    assert not _can_flip_label("left arrow") and not _can_flip_label("clock face")
+    pts = np.array([[0.1, 0.2], [0.8, 0.2], [0.8, 0.8]])
+    styled = [(pts, 1, 0, 0)]
+    xs_no_flip = [_augment_styled(styled, np.random.default_rng(s), allow_flip=False)[0][0][0, 0] for s in range(20)]
+    xs_flip = [_augment_styled(styled, np.random.default_rng(s), allow_flip=True)[0][0][0, 0] for s in range(20)]
+    assert all(x < 0.3 for x in xs_no_flip)
+    assert any(x > 0.7 for x in xs_flip) and any(x < 0.3 for x in xs_flip)
