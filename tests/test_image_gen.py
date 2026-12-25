@@ -70,11 +70,16 @@ def test_components_preprocess_cache_and_grid(tmp_path):
             calls.extend(prompts)
             return np.stack([np.ones(8, dtype=np.float32) * (i + 1) for i in range(len(prompts))], axis=0)
 
+        def rgb_images(self, images):
+            return np.ones((len(images), 8), dtype=np.float32)
+
     enc = FrozenSiglipText(backend=FakeSig())
     e1 = enc.encode(["Red Cat", "red cat", "blue dog"])
     e2 = enc.encode(["RED CAT"])
     assert e1.shape == (3, 8) and torch.allclose(e1[0], e1[1]) and torch.allclose(e1[0], e2[0])
     assert len(calls) == 2
+    img_v = enc.encode_images([raw, raw])
+    assert img_v.shape == (2, 8) and torch.allclose(img_v.norm(dim=-1), torch.ones(2))
 
     out_png = tmp_path / "grid.png"
     save_image_grid([raw, raw, raw], ["a", "b", "c"], str(out_png), cols=2)
@@ -106,6 +111,10 @@ def test_train_image_gen_smoke_and_resume(tmp_path):
                 out.append(rng.normal(size=16).astype(np.float32))
             return torch.from_numpy(np.stack(out, axis=0))
 
+        def encode_images(self, images):
+            vecs = np.ones((len(images), 16), dtype=np.float32)
+            return torch.from_numpy(vecs / np.linalg.norm(vecs, axis=-1, keepdims=True))
+
     def fake_stream():
         while True:
             yield torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0), ["orange cat", "red apple"]
@@ -120,7 +129,10 @@ def test_train_image_gen_smoke_and_resume(tmp_path):
     )
     assert (out_dir / "samples.png").exists()
     rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
-    assert len(rows) >= 2 and all(np.isfinite(r["flow_loss"]) for r in rows)
+    train_rows = [r for r in rows if "flow_loss" in r]
+    eval_rows = [r for r in rows if r.get("kind") == "eval"]
+    assert len(train_rows) >= 2 and all(np.isfinite(r["flow_loss"]) for r in train_rows)
+    assert eval_rows and all("siglip_text_sim" in r and np.isfinite(r["siglip_text_sim"]) for r in eval_rows)
     state = torch.load(ckpt, map_location="cpu", weights_only=False)
     assert state["step"] == 4 and state["ema_updates"] == 2
 

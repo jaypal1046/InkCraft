@@ -208,6 +208,25 @@ def train_image_gen(
             imgs = vae.decode(lat)
             save_image_grid(imgs, eval_prompts, os.path.join(out_dir, "samples.png"), cols=4)
             save_image_grid(imgs, eval_prompts, os.path.join(out_dir, f"samples_{step_num:06d}.png"), cols=4)
+            siglip_sim = None
+            per_prompt = None
+            if hasattr(text_enc, "encode_images"):
+                try:
+                    img_vecs = text_enc.encode_images(imgs).float().cpu()
+                    txt_vecs = emb.float().cpu()
+                    txt_vecs = txt_vecs / txt_vecs.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                    sims = (img_vecs * txt_vecs).sum(dim=-1).tolist()
+                    siglip_sim = float(sum(sims) / max(len(sims), 1))
+                    per_prompt = {p: round(float(s), 4) for p, s in zip(eval_prompts, sims)}
+                except Exception as exc:
+                    print(f"  [warn] SigLIP image-text eval skipped: {exc}", flush=True)
+            row = {"ts": round(time.time(), 1), "kind": "eval", "step": step_num}
+            if siglip_sim is not None:
+                row["siglip_text_sim"] = round(siglip_sim, 5)
+                row["per_prompt"] = per_prompt
+                print(f"  eval step {step_num} | siglip_text_sim={siglip_sim:.4f}", flush=True)
+            with open(metrics_path, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(row) + "\n")
         finally:
             model.load_state_dict(backup)
             del backup

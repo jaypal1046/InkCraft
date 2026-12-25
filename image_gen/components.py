@@ -84,6 +84,21 @@ class FrozenSiglipText:
         self._dim = int(arr.shape[-1])
         return torch.from_numpy(arr)
 
+    def encode_images(self, images: list, size: int = 224, batch: int = 16) -> torch.Tensor:
+        """Encode list of RGB PIL images to unit-normalized SigLIP vectors."""
+        enc = self._get()
+        if hasattr(enc, "rgb_images"):
+            arr = np.asarray(enc.rgb_images(images), dtype=np.float32)
+            norms = np.maximum(np.linalg.norm(arr, axis=-1, keepdims=True), 1e-12)
+            return torch.from_numpy(arr / norms)
+        rgb = np.stack([np.asarray(im.convert("RGB").resize((size, size), Image.BICUBIC), dtype=np.float32) for im in images], axis=0)
+        outs = []
+        with enc.torch.no_grad():
+            x = enc.torch.from_numpy(rgb).to(enc.dev).to(enc.model.dtype).div(127.5).sub(1).permute(0, 3, 1, 2)
+            for k in range(0, len(x), batch):
+                outs.append(enc.unit(enc.model.get_image_features(pixel_values=x[k : k + batch])))
+        return torch.from_numpy(np.concatenate(outs, axis=0).astype(np.float32))
+
 
 def preprocess_pil(img: Image.Image, size: int = 256) -> torch.Tensor:
     """Center-crop & resize PIL image to (3, size, size) float32 tensor in [-1, 1]."""
