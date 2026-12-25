@@ -332,13 +332,14 @@ ARROWS = {"→": (1, 0), "↗": (1, 1), "↑": (0, 1), "↖": (-1, 1), "←": (-
 def read_arrow_merges(path, n):
     ids = {arrow: int(_DIR_LOOKUP[step[0] + 1, step[1] + 1]) for arrow, step in ARROWS.items()}
     merges = []
-    for line in open(path, encoding="utf-8"):
-        pair = line.split()
-        if len(merges) == n:
-            break
-        if len(pair) == 2 and pair[0] in ids and pair[1] in ids and pair[0] + pair[1] not in ids:
-            ids[pair[0] + pair[1]] = N_BASE + len(merges)
-            merges.append((ids[pair[0]], ids[pair[1]], N_BASE + len(merges)))
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            pair = line.split()
+            if len(merges) == n:
+                break
+            if len(pair) == 2 and pair[0] in ids and pair[1] in ids and pair[0] + pair[1] not in ids:
+                ids[pair[0] + pair[1]] = N_BASE + len(merges)
+                merges.append((ids[pair[0]], ids[pair[1]], N_BASE + len(merges)))
     return merges
 
 
@@ -653,7 +654,8 @@ def name_of(path):
 
 def learn_tokens(cfg, each=400, fresh=False):
     if cfg.tokens and os.path.exists(cfg.tokens) and not fresh:
-        saved = json.load(open(cfg.tokens))
+        with open(cfg.tokens, encoding="utf-8") as f:
+            saved = json.load(f)
         if saved["grid"] != cfg.grid or saved["n_merges"] != cfg.n_merges:
             raise SystemExit(f"{cfg.tokens} was learned at grid {saved['grid']} with {saved['n_merges']} merges; "
                              f"pass --tokens with another path to learn a vocabulary for grid {cfg.grid} with {cfg.n_merges}")
@@ -1612,11 +1614,18 @@ def distribute(cfg):
 
 def sync_grads(model):
     if WORLD > 1:
-        grads = [p.grad for p in model.parameters() if p.grad is not None]
-        flat = torch.cat([g.reshape(-1) for g in grads])
-        dist.all_reduce(flat, op=dist.ReduceOp.AVG)
-        for g, mean in zip(grads, flat.split([g.numel() for g in grads])):
-            g.copy_(mean.view_as(g))
+        params = list(model.parameters())
+        if not params:
+            return
+        with torch.no_grad():
+            for p in params:
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+            flat = torch.cat([p.grad.detach().reshape(-1) for p in params])
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+            flat.div_(WORLD)
+            for p, mean in zip(params, flat.split([p.numel() for p in params])):
+                p.grad.copy_(mean.view_as(p))
 
 
 def warm(step_model, model, batch_size, device, mixed=False, tokens=0):
