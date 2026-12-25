@@ -111,3 +111,18 @@ def test_augment_flip_and_label_guard():
     xs_flip = [_augment_styled(styled, np.random.default_rng(s), allow_flip=True)[0][0][0, 0] for s in range(20)]
     assert all(x < 0.3 for x in xs_no_flip)
     assert any(x > 0.7 for x in xs_flip) and any(x < 0.3 for x in xs_flip)
+
+
+def test_openmoji_catalog_keeps_compound_skips_skin_tones(tmp_path):
+    import json
+    from tools.auto_train_v2 import _load_openmoji_catalog
+
+    cache = tmp_path / "openmoji.json"
+    cache.write_text(json.dumps([
+        {"hexcode": "1F431", "group": "animals-nature", "annotation": "cat face"},
+        {"hexcode": "1F408-200D-2B1B", "group": "animals-nature", "annotation": "black cat"},
+        {"hexcode": "1F44B-1F3FD", "group": "objects", "annotation": "waving hand"},
+        {"hexcode": "1F1EE-1F1F3", "group": "flags", "annotation": "flag: india"},
+    ]), encoding="utf-8")
+    kept = _load_openmoji_catalog(str(cache))
+    assert kept == [("1F431", "cat face"), ("1F408-200D-2B1B", "black cat")]

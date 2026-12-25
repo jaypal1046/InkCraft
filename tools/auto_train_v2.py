@@ -386,6 +386,9 @@ def _fetch_bytes(url, timeout=12):
         return resp.read()
 
 
+_SKIN_TONES = ("1F3FB", "1F3FC", "1F3FD", "1F3FE", "1F3FF")
+
+
 def _load_openmoji_catalog(cache_path, groups=(
     "animals-nature", "smileys-emotion", "objects", "travel-places",
     "food-drink", "activities", "symbols",
@@ -399,8 +402,12 @@ def _load_openmoji_catalog(cache_path, groups=(
         items = json.load(f)
     kept = []
     for it in items:
-        if it.get("group") in groups and "-" not in it.get("hexcode", "") and it.get("annotation"):
-            kept.append((it["hexcode"], it["annotation"].lower()))
+        hx = it.get("hexcode", "")
+        if it.get("group") in groups and it.get("annotation") and hx:
+            if any(tone in hx.upper() for tone in _SKIN_TONES):
+                continue
+            # Keep single-codepoint and unique compound emojis (skip skin-tone duplicates).
+            kept.append((hx, it["annotation"].lower()))
     return kept
 
 
