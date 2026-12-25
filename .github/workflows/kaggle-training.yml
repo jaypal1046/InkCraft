@@ -1,9 +1,9 @@
 name: Kaggle training
 
 on:
-  schedule:
-    # Daily at 01:17 IST (previous day in UTC).
-    - cron: '47 19 * * *'
+  # Paused in favor of image-gen-training.yml (PenGPT V2 is archived at tag archive/pengpt-v2).
+  # schedule:
+  #   - cron: '47 19 * * *'
   workflow_dispatch:
     inputs:
       mode:

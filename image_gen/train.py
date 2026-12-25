@@ -283,6 +283,8 @@ def train_image_gen(
     finally:
         if world_size > 1 and dist.is_initialized():
             dist.destroy_process_group()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
     if is_main:
         print(f"ImageGen finished at step {global_step} -> {latest_pt}", flush=True)
     return latest_pt

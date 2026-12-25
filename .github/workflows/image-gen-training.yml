@@ -1,0 +1,57 @@
+name: ImageGen training
+
+on:
+  schedule:
+    # Daily at 01:17 IST (previous day in UTC).
+    - cron: '47 19 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Start a short GPU smoke check or a production DiT Flow-Matching session
+        type: choice
+        default: smoke
+        options:
+          - smoke
+          - production
+      max_seconds:
+        description: Optional training duration override in seconds (blank = default 13800s)
+        type: string
+        default: ''
+      timeout:
+        description: Optional Kaggle hard timeout override in seconds (blank = default 14700s)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-gen-training
+  cancel-in-progress: false
+
+jobs:
+  launch:
+    if: github.event_name == 'workflow_dispatch' || vars.KAGGLE_TRAINING_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: test -n "$KAGGLE_API_TOKEN" || { echo 'Add the KAGGLE_API_TOKEN Actions secret'; exit 1; }
+      - run: python -m pip install --disable-pip-version-check kaggle==2.2.5 six
+      - if: github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke'
+        run: python tools/launch_image_gen.py --smoke
+      - if: github.event_name == 'schedule' || inputs.mode == 'production'
+        env:
+          INPUT_MAX_SECONDS: ${{ inputs.max_seconds }}
+          INPUT_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          args=()
+          if [ -n "$INPUT_MAX_SECONDS" ]; then args+=(--max-seconds "$INPUT_MAX_SECONDS"); fi
+          if [ -n "$INPUT_TIMEOUT" ]; then args+=(--timeout "$INPUT_TIMEOUT"); fi
+          python tools/launch_image_gen.py "${args[@]}"

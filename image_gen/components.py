@@ -118,6 +118,11 @@ def stream_captioned_batches(
         for row in ds:
             img = row.get(image_key)
             cap = row.get(text_key)
+            if not cap:
+                for alt in ("caption", "text", "prompt", "captions"):
+                    if row.get(alt):
+                        cap = row[alt]
+                        break
             if isinstance(cap, list):
                 cap = cap[0] if cap else ""
             if img is None or not cap:
