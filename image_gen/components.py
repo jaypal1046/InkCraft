@@ -112,8 +112,51 @@ def preprocess_pil(img: Image.Image, size: int = 256) -> torch.Tensor:
     return torch.from_numpy(arr).permute(2, 0, 1)
 
 
+DEFAULT_DATASETS = (
+    "jxie/coco_captions",
+    "brivangl/midjourney-v6-llava",
+    "reach-vb/pokemon-blip-captions",
+)
+
+
+def parse_dataset_list(dataset_spec) -> list:
+    if isinstance(dataset_spec, (list, tuple)):
+        return [str(s).strip() for s in dataset_spec if str(s).strip()]
+    return [s.strip() for s in str(dataset_spec).split(",") if s.strip()]
+
+
+def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, image_size: int, shuffle_buffer: int, seed: int):
+    from datasets import load_dataset
+
+    while True:
+        try:
+            ds = load_dataset(dataset_name, split=split, streaming=True)
+            if shuffle_buffer > 0:
+                ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+            for row in ds:
+                img = row.get(image_key)
+                cap = row.get(text_key)
+                if not cap:
+                    for alt in ("caption", "text", "prompt", "llava", "captions"):
+                        if row.get(alt):
+                            cap = row[alt]
+                            break
+                if isinstance(cap, list):
+                    cap = cap[0] if cap else ""
+                if img is None or not cap or not isinstance(img, Image.Image) or min(img.size) < 64:
+                    continue
+                try:
+                    yield preprocess_pil(img, size=image_size), str(cap).strip()
+                except Exception:
+                    continue
+        except Exception as exc:
+            print(f"  [warn] stream '{dataset_name}' interrupted ({exc}); retrying...", flush=True)
+            seed += 1
+            yield None
+
+
 def stream_captioned_batches(
-    dataset_name: str = "jxie/coco_captions",
+    dataset_name=",".join(DEFAULT_DATASETS),
     split: str = "train",
     image_key: str = "image",
     text_key: str = "caption",
@@ -122,38 +165,25 @@ def stream_captioned_batches(
     shuffle_buffer: int = 500,
     seed: int = 0,
 ):
-    """Stream paired (RGB tensor [-1,1], caption str) batches without filling disk."""
-    from datasets import load_dataset
-
-    ds = load_dataset(dataset_name, split=split, streaming=True)
-    if shuffle_buffer > 0:
-        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    """Stream balanced round-robin (RGB tensor [-1,1], caption str) batches across 1+ HuggingFace datasets."""
+    names = parse_dataset_list(dataset_name) or list(DEFAULT_DATASETS)
+    iters = [
+        _iter_source(name, split, image_key, text_key, image_size, shuffle_buffer, seed + idx * 101)
+        for idx, name in enumerate(names)
+    ]
     imgs, caps = [], []
+    turn = 0
     while True:
-        for row in ds:
-            img = row.get(image_key)
-            cap = row.get(text_key)
-            if not cap:
-                for alt in ("caption", "text", "prompt", "captions"):
-                    if row.get(alt):
-                        cap = row[alt]
-                        break
-            if isinstance(cap, list):
-                cap = cap[0] if cap else ""
-            if img is None or not cap:
-                continue
-            try:
-                if not isinstance(img, Image.Image):
-                    continue
-                if min(img.size) < 64:
-                    continue
-                imgs.append(preprocess_pil(img, size=image_size))
-                caps.append(str(cap).strip())
-            except Exception:
-                continue
-            if len(imgs) == batch_size:
-                yield torch.stack(imgs, dim=0), caps
-                imgs, caps = [], []
+        item = next(iters[turn % len(iters)])
+        turn += 1
+        if item is None:
+            continue
+        img_t, cap = item
+        imgs.append(img_t)
+        caps.append(cap)
+        if len(imgs) == batch_size:
+            yield torch.stack(imgs, dim=0), caps
+            imgs, caps = [], []
 
 
 def save_image_grid(images: list, prompts: list, out_path: str, cols: int = 4, pad: int = 8, label_h: int = 22):

@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from image_gen.components import FrozenSiglipText, FrozenVAE, save_image_grid, stream_captioned_batches
+from image_gen.components import DEFAULT_DATASETS, FrozenSiglipText, FrozenVAE, save_image_grid, stream_captioned_batches
 from image_gen.dit import DiT, DiTConfig, flow_matching_loss, sample_flow
 
 DEFAULT_PROMPTS = [
@@ -58,7 +58,7 @@ def _lr_mult(step: int, warmup: int, elapsed_s: float, max_seconds: int = None,
 
 def train_image_gen(
     out_dir: str = "out/image_gen",
-    dataset: str = "jxie/coco_captions",
+    dataset: str = ",".join(DEFAULT_DATASETS),
     image_key: str = "image",
     text_key: str = "caption",
     vae_id: str = "madebyollin/sdxl-vae-fp16-fix",
@@ -311,7 +311,7 @@ def train_image_gen(
 def main():
     ap = argparse.ArgumentParser(description="InkCraft ImageGen (VAE + SigLIP + DiT + Flow Matching)")
     ap.add_argument("--out", default="out/image_gen")
-    ap.add_argument("--dataset", default="jxie/coco_captions")
+    ap.add_argument("--dataset", default=",".join(DEFAULT_DATASETS), help="Comma-separated HuggingFace streaming image-caption datasets")
     ap.add_argument("--image-key", default="image")
     ap.add_argument("--text-key", default="caption")
     ap.add_argument("--vae-id", default="madebyollin/sdxl-vae-fp16-fix")

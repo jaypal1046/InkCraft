@@ -75,8 +75,11 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists):
     raise RuntimeError("Checkpoint dataset did not expose the uploaded run marker in time")
 
 
+DEFAULT_DATASETS = "jxie/coco_captions,brivangl/midjourney-v6-llava,reach-vb/pokemon-blip-captions"
+
+
 def build_kernel(folder, kernel, title, dataset, smoke, max_seconds=None, timeout=None,
-                 dataset_name="jxie/coco_captions", image_size=256):
+                 dataset_name=DEFAULT_DATASETS, image_size=256):
     buffer = io.BytesIO()
     files = sorted((ROOT / "image_gen").glob("*.py")) + [ROOT / "vectors.py", ROOT / "strokes.py"]
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -150,7 +153,7 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="Run a separate 5-minute GPU smoke notebook")
     parser.add_argument("--max-seconds", type=int, default=None, help="Override production training seconds (default 13800)")
     parser.add_argument("--timeout", type=int, default=None, help="Override production Kaggle hard timeout seconds (default 14700)")
-    parser.add_argument("--dataset", default="jxie/coco_captions", help="HuggingFace streaming image-caption dataset")
+    parser.add_argument("--dataset", default=DEFAULT_DATASETS, help="Comma-separated HuggingFace streaming image-caption datasets")
     parser.add_argument("--image-size", type=int, default=256)
     args = parser.parse_args()
     if args.max_seconds is not None and args.max_seconds <= 0:

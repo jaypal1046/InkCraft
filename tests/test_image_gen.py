@@ -4,7 +4,7 @@ from PIL import Image
 import torch
 
 from image_gen import DiT, DiTConfig, flow_matching_loss, sample_flow
-from image_gen.components import FrozenSiglipText, preprocess_pil, save_image_grid
+from image_gen.components import DEFAULT_DATASETS, FrozenSiglipText, parse_dataset_list, preprocess_pil, save_image_grid
 from image_gen.train import train_image_gen
 
 
@@ -146,3 +146,9 @@ def test_train_image_gen_smoke_and_resume(tmp_path):
     )
     state2 = torch.load(ckpt2, map_location="cpu", weights_only=False)
     assert state2["step"] == 6 and state2["ema_updates"] == 3
+
+
+def test_default_multi_source_dataset_parsing():
+    assert len(DEFAULT_DATASETS) == 3
+    assert parse_dataset_list(",".join(DEFAULT_DATASETS)) == list(DEFAULT_DATASETS)
+    assert parse_dataset_list("  a/one , b/two , ") == ["a/one", "b/two"]
