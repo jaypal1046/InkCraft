@@ -515,8 +515,6 @@ def train_kaggle_v2(
             visual = float(np.mean([m["visual_proxy"] for m in metrics.values()]))
             completion = float(np.mean([m["completion_rate"] for m in metrics.values()]))
             combined = mean_loss + (1 - visual) + .5 * (1 - completion)
-            if siglip_summary is not None:
-                combined += 0.25 * (1.0 - max(0.0, siglip_summary["text_sim"]))
             report = {"step": global_step if eval_step is None else eval_step, "curriculum_version": curriculum_version,
                       "val_loss": losses, "macro_loss": mean_loss, "visual_proxy": visual,
                       "completion_rate": completion, "selection_score": combined,

@@ -115,6 +115,8 @@ if {bool(dataset)!r}:
             shutil.copy2(checkpoint.parent / name, out / name)
 if {smoke!r}:
     args.extend(["--n_layer", "2", "--n_head", "2", "--n_embd", "64", "--batch_size", "2", "--steps_per_batch", "10"])
+else:
+    args.append("--siglip-eval")
 with tempfile.TemporaryDirectory() as directory:
     with zipfile.ZipFile(io.BytesIO(base64.b64decode({payload!r}))) as archive:
         archive.extractall(directory)
