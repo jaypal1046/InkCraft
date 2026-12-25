@@ -1,0 +1,155 @@
+"""Frozen pretrained VAE, SigLIP text encoder wrapper, streaming dataset, and PNG contact sheet."""
+
+import math
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+
+
+class FrozenVAE:
+    """Lazy wrapper around a pretrained diffusers AutoencoderKL (SDXL/SD VAE)."""
+
+    def __init__(self, model_id: str = "madebyollin/sdxl-vae-fp16-fix", device=None):
+        self.model_id = model_id
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        self._vae = None
+
+    def _load(self):
+        if self._vae is None:
+            from diffusers import AutoencoderKL
+            self._vae = AutoencoderKL.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device).eval()
+            for p in self._vae.parameters():
+                p.requires_grad_(False)
+        return self._vae
+
+    @property
+    def scaling_factor(self) -> float:
+        return float(self._load().config.scaling_factor)
+
+    @property
+    def latent_channels(self) -> int:
+        return int(self._load().config.latent_channels)
+
+    @torch.no_grad()
+    def encode(self, rgb_m1_1: torch.Tensor) -> torch.Tensor:
+        """Encode (B, 3, H, W) images in [-1, 1] -> scaled latents (B, C, H/8, W/8)."""
+        vae = self._load()
+        x = rgb_m1_1.to(device=self.device, dtype=self.dtype)
+        dist = vae.encode(x).latent_dist
+        return dist.sample() * vae.config.scaling_factor
+
+    @torch.no_grad()
+    def decode(self, latents: torch.Tensor) -> list:
+        """Decode scaled latents (B, C, H/8, W/8) -> list of PIL.Image RGB."""
+        vae = self._load()
+        z = (latents.to(device=self.device, dtype=self.dtype) / vae.config.scaling_factor)
+        imgs = vae.decode(z).sample.clamp(-1.0, 1.0)
+        imgs = ((imgs + 1.0) * 127.5).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+        return [Image.fromarray(arr, mode="RGB") for arr in imgs]
+
+
+class FrozenSiglipText:
+    """Cached SigLIP text encoder reusing repo's vectors.Siglip (default dim=1152)."""
+
+    def __init__(self, backend=None):
+        self._backend = backend
+        self._cache = {}
+        self._dim = None
+
+    def _get(self):
+        if self._backend is None:
+            from vectors import Siglip
+            self._backend = Siglip()
+        return self._backend
+
+    @property
+    def dim(self) -> int:
+        if self._dim is None:
+            self._dim = int(self.encode(["a photo"]).shape[-1])
+        return self._dim
+
+    def encode(self, prompts: list) -> torch.Tensor:
+        missing = []
+        for p in prompts:
+            k = (p or "").strip().lower()
+            if k not in self._cache:
+                missing.append(k)
+        if missing:
+            unique = list(dict.fromkeys(missing))
+            vecs = np.asarray(self._get().texts(unique), dtype=np.float32)
+            for k, v in zip(unique, vecs):
+                self._cache[k] = v / max(float(np.linalg.norm(v)), 1e-12)
+        arr = np.stack([self._cache[(p or "").strip().lower()] for p in prompts], axis=0)
+        self._dim = int(arr.shape[-1])
+        return torch.from_numpy(arr)
+
+
+def preprocess_pil(img: Image.Image, size: int = 256) -> torch.Tensor:
+    """Center-crop & resize PIL image to (3, size, size) float32 tensor in [-1, 1]."""
+    img = img.convert("RGB")
+    w, h = img.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    img = img.crop((left, top, left + side, top + side)).resize((size, size), Image.BICUBIC)
+    arr = np.asarray(img, dtype=np.float32) / 127.5 - 1.0
+    return torch.from_numpy(arr).permute(2, 0, 1)
+
+
+def stream_captioned_batches(
+    dataset_name: str = "jxie/coco_captions",
+    split: str = "train",
+    image_key: str = "image",
+    text_key: str = "caption",
+    image_size: int = 256,
+    batch_size: int = 16,
+    shuffle_buffer: int = 500,
+    seed: int = 0,
+):
+    """Stream paired (RGB tensor [-1,1], caption str) batches without filling disk."""
+    from datasets import load_dataset
+
+    ds = load_dataset(dataset_name, split=split, streaming=True)
+    if shuffle_buffer > 0:
+        ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    imgs, caps = [], []
+    while True:
+        for row in ds:
+            img = row.get(image_key)
+            cap = row.get(text_key)
+            if isinstance(cap, list):
+                cap = cap[0] if cap else ""
+            if img is None or not cap:
+                continue
+            try:
+                if not isinstance(img, Image.Image):
+                    continue
+                if min(img.size) < 64:
+                    continue
+                imgs.append(preprocess_pil(img, size=image_size))
+                caps.append(str(cap).strip())
+            except Exception:
+                continue
+            if len(imgs) == batch_size:
+                yield torch.stack(imgs, dim=0), caps
+                imgs, caps = [], []
+
+
+def save_image_grid(images: list, prompts: list, out_path: str, cols: int = 4, pad: int = 8, label_h: int = 22):
+    """Save a crisp labeled PNG contact sheet."""
+    if not images:
+        return
+    w, h = images[0].size
+    cols = max(1, min(cols, len(images)))
+    rows = math.ceil(len(images) / cols)
+    canvas = Image.new("RGB", (cols * (w + pad) + pad, rows * (h + label_h + pad) + pad), (245, 245, 248))
+    draw = ImageDraw.Draw(canvas)
+    for i, img in enumerate(images):
+        r, c = divmod(i, cols)
+        x = pad + c * (w + pad)
+        y = pad + r * (h + label_h + pad)
+        canvas.paste(img.convert("RGB"), (x, y))
+        label = (prompts[i] if i < len(prompts) else "")[:36]
+        draw.text((x + 2, y + h + 4), label, fill=(30, 30, 35))
+    canvas.save(out_path)

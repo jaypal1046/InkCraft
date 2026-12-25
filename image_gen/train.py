@@ -1,0 +1,323 @@
+"""DDP-ready Rectified Flow Matching trainer for InkCraft ImageGen (VAE + SigLIP + DiT)."""
+
+import argparse
+from dataclasses import asdict
+import json
+import math
+import os
+import sys
+import time
+import torch
+import torch.distributed as dist
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from image_gen.components import FrozenSiglipText, FrozenVAE, save_image_grid, stream_captioned_batches
+from image_gen.dit import DiT, DiTConfig, flow_matching_loss, sample_flow
+
+DEFAULT_PROMPTS = [
+    "a cute orange cat sitting on a wooden table",
+    "a cartoon superhero jumping in the sky",
+    "a red house with a blue roof and green trees",
+    "a smiling dog face on a bright yellow background",
+    "a snowy mountain lake at sunset",
+    "a fresh red apple with a green leaf",
+    "an owl perched on a tree branch at night",
+    "a futuristic robot walking in a city street",
+]
+
+
+def _ddp_avg_grads(params, world_size: int):
+    if world_size <= 1 or not params:
+        return
+    with torch.no_grad():
+        for p in params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        flat = torch.cat([p.grad.detach().reshape(-1) for p in params])
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        flat.div_(world_size)
+        for p, avg in zip(params, flat.split([p.numel() for p in params])):
+            p.grad.copy_(avg.view_as(p))
+
+
+def _lr_mult(step: int, warmup: int, elapsed_s: float, max_seconds: int = None,
+             half_life_steps: int = 200_000, floor_mult: float = 0.2):
+    warm = min(1.0, (step + 1) / max(1, warmup))
+    g_decay = max(floor_mult, 0.5 ** (max(0, step) / float(half_life_steps))) if half_life_steps else 1.0
+    if not max_seconds or max_seconds <= 0:
+        return warm * g_decay
+    frac = max(0.0, min(1.0, elapsed_s / max_seconds))
+    if frac <= 0.75:
+        return warm * g_decay
+    p = (frac - 0.75) / 0.25
+    return warm * g_decay * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * p)))
+
+
+def train_image_gen(
+    out_dir: str = "out/image_gen",
+    dataset: str = "jxie/coco_captions",
+    image_key: str = "image",
+    text_key: str = "caption",
+    vae_id: str = "madebyollin/sdxl-vae-fp16-fix",
+    image_size: int = 256,
+    batch_size: int = 8,
+    steps: int = 1000,
+    max_seconds: int = None,
+    hidden_size: int = 512,
+    depth: int = 12,
+    num_heads: int = 8,
+    patch_size: int = 2,
+    lr: float = 2e-4,
+    warmup: int = 200,
+    ema_decay: float = 0.995,
+    ema_every: int = 10,
+    sample_every: int = 250,
+    sample_steps: int = 24,
+    guidance: float = 4.5,
+    save_every: int = 250,
+    print_every: int = 20,
+    resume_path: str = None,
+    seed: int = 0,
+    vae=None,
+    text_encoder=None,
+    batch_iter=None,
+    prompts=None,
+):
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    start_t = time.monotonic()
+    deadline = start_t + max_seconds if max_seconds is not None else None
+    rank = int(os.environ.get("RANK", 0))
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    is_main = rank == 0
+
+    if world_size > 1:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            dev = torch.device("cuda", local_rank)
+            backend = "nccl"
+        else:
+            dev = torch.device("cpu")
+            backend = "gloo"
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend)
+    else:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = dev.type == "cuda"
+
+    if is_main:
+        os.makedirs(out_dir, exist_ok=True)
+    latest_pt = os.path.join(out_dir, "ckpt_latest.pt")
+    metrics_path = os.path.join(out_dir, "metrics.jsonl")
+    if resume_path is None and os.path.isfile(latest_pt):
+        resume_path = latest_pt
+
+    vae = vae if vae is not None else FrozenVAE(model_id=vae_id, device=dev)
+    text_enc = text_encoder if text_encoder is not None else FrozenSiglipText()
+    text_dim = int(text_enc.dim)
+    latent_ch = int(vae.latent_channels)
+    latent_size = image_size // 8
+    eval_prompts = list(prompts or DEFAULT_PROMPTS)
+
+    saved = torch.load(resume_path, map_location="cpu", weights_only=False) if (resume_path and os.path.isfile(resume_path)) else {}
+    cfg = DiTConfig(**saved["config"]) if "config" in saved else DiTConfig(
+        in_channels=latent_ch,
+        patch_size=patch_size,
+        hidden_size=hidden_size,
+        depth=depth,
+        num_heads=num_heads,
+        text_dim=text_dim,
+    )
+    torch.manual_seed(seed + rank)
+    model = DiT(cfg).to(dev)
+    if "model" in saved:
+        model.load_state_dict(saved["model"])
+    if world_size > 1:
+        with torch.no_grad():
+            for t in list(model.parameters()) + list(model.buffers()):
+                dist.broadcast(t.data, src=0)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=0.01)
+    if "optimizer" in saved:
+        opt.load_state_dict(saved["optimizer"])
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    if use_amp and "scaler" in saved:
+        scaler.load_state_dict(saved["scaler"])
+
+    global_step = int(saved.get("step", 0))
+    ema_updates = int(saved.get("ema_updates", 0))
+    if "ema_model" in saved:
+        ema_state = {k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone()
+                     for k, v in saved["ema_model"].items()}
+    else:
+        ema_state = {k: v.detach().float().cpu().clone() if v.is_floating_point() else v.detach().cpu().clone()
+                     for k, v in model.state_dict().items()}
+    del saved
+
+    if is_main:
+        n_params = sum(p.numel() for p in model.parameters())
+        print(
+            f"ImageGen DiT ({cfg.depth}L-{cfg.num_heads}H-{cfg.hidden_size}D) | params={n_params:,} | "
+            f"device={dev} | world_size={world_size} | img={image_size}px -> latent={latent_ch}x{latent_size}x{latent_size}",
+            flush=True,
+        )
+
+    def update_ema():
+        nonlocal ema_updates
+        ema_updates += 1
+        d = min(ema_decay ** ema_every, (1.0 + ema_updates) / (10.0 + ema_updates))
+        with torch.no_grad():
+            for k, v in model.state_dict().items():
+                if ema_state[k].is_floating_point():
+                    ema_state[k].mul_(d).add_(v.detach().float().cpu(), alpha=1.0 - d)
+                else:
+                    ema_state[k] = v.detach().cpu().clone()
+
+    def save_ckpt():
+        if not is_main:
+            return
+        state = {
+            "config": asdict(cfg),
+            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "ema_model": ema_state,
+            "ema_updates": ema_updates,
+            "optimizer": opt.state_dict(),
+            "scaler": scaler.state_dict(),
+            "step": global_step,
+        }
+        torch.save(state, latest_pt + ".tmp")
+        os.replace(latest_pt + ".tmp", latest_pt)
+
+    def sample_and_save(step_num: int):
+        if not is_main:
+            return
+        backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        if ema_updates > 0:
+            model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
+        try:
+            emb = text_enc.encode(eval_prompts).to(dev)
+            gen = torch.Generator(device=dev).manual_seed(42)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                lat = sample_flow(
+                    model, (len(eval_prompts), latent_ch, latent_size, latent_size),
+                    emb, steps=sample_steps, guidance=guidance, generator=gen,
+                )
+            imgs = vae.decode(lat)
+            save_image_grid(imgs, eval_prompts, os.path.join(out_dir, "samples.png"), cols=4)
+            save_image_grid(imgs, eval_prompts, os.path.join(out_dir, f"samples_{step_num:06d}.png"), cols=4)
+        finally:
+            model.load_state_dict(backup)
+            del backup
+        model.train()
+
+    stream = batch_iter if batch_iter is not None else stream_captioned_batches(
+        dataset_name=dataset, image_key=image_key, text_key=text_key,
+        image_size=image_size, batch_size=batch_size, seed=seed + rank,
+    )
+    model.train()
+    local_steps = 0
+    t_log = time.monotonic()
+    running = 0.0
+    n_run = 0
+
+    try:
+        while deadline is not None or local_steps < steps:
+            stop = bool(deadline is not None and time.monotonic() >= deadline) if is_main else False
+            if world_size > 1:
+                box = [stop]
+                dist.broadcast_object_list(box, src=0)
+                stop = box[0]
+            if stop:
+                break
+
+            rgb_batch, captions = next(stream)
+            with torch.no_grad():
+                x0 = vae.encode(rgb_batch).float()
+                txt_emb = text_enc.encode(captions).to(dev, dtype=torch.float32)
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                loss = flow_matching_loss(model, x0, txt_emb)
+            scaler.scale(loss).backward()
+            params = list(model.parameters())
+            _ddp_avg_grads(params, world_size)
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            mult = _lr_mult(global_step, warmup, time.monotonic() - start_t, max_seconds)
+            for g in opt.param_groups:
+                g["lr"] = lr * mult
+            scaler.step(opt)
+            scaler.update()
+
+            global_step += 1
+            local_steps += 1
+            running += float(loss.item())
+            n_run += 1
+            if ema_every > 0 and global_step % ema_every == 0:
+                update_ema()
+
+            if is_main and (local_steps == 1 or local_steps % max(1, print_every) == 0):
+                dt = time.monotonic() - t_log
+                t_log = time.monotonic()
+                avg_l = running / max(n_run, 1)
+                running, n_run = 0.0, 0
+                per_s = dt if local_steps == 1 else dt / max(1, print_every)
+                print(f"  step {global_step} | flow_loss={avg_l:.4f} | lr={lr * mult:.2e} | {per_s:.2f}s/step", flush=True)
+                with open(metrics_path, "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps({"ts": round(time.time(), 1), "step": global_step, "flow_loss": round(avg_l, 5), "lr": lr * mult}) + "\n")
+
+            if sample_every > 0 and local_steps % sample_every == 0:
+                sample_and_save(global_step)
+                if world_size > 1:
+                    dist.barrier()
+            if save_every > 0 and local_steps % save_every == 0:
+                save_ckpt()
+                if world_size > 1:
+                    dist.barrier()
+
+        save_ckpt()
+        sample_and_save(global_step)
+    finally:
+        if world_size > 1 and dist.is_initialized():
+            dist.destroy_process_group()
+    if is_main:
+        print(f"ImageGen finished at step {global_step} -> {latest_pt}", flush=True)
+    return latest_pt
+
+
+def main():
+    ap = argparse.ArgumentParser(description="InkCraft ImageGen (VAE + SigLIP + DiT + Flow Matching)")
+    ap.add_argument("--out", default="out/image_gen")
+    ap.add_argument("--dataset", default="jxie/coco_captions")
+    ap.add_argument("--image-key", default="image")
+    ap.add_argument("--text-key", default="caption")
+    ap.add_argument("--vae-id", default="madebyollin/sdxl-vae-fp16-fix")
+    ap.add_argument("--image-size", type=int, default=256)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--steps", type=int, default=1000)
+    ap.add_argument("--max-seconds", type=int, default=None)
+    ap.add_argument("--hidden-size", type=int, default=512)
+    ap.add_argument("--depth", type=int, default=12)
+    ap.add_argument("--num-heads", type=int, default=8)
+    ap.add_argument("--patch-size", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--sample-every", type=int, default=250)
+    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--resume", default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+    train_image_gen(
+        out_dir=args.out, dataset=args.dataset, image_key=args.image_key, text_key=args.text_key,
+        vae_id=args.vae_id, image_size=args.image_size, batch_size=args.batch_size,
+        steps=args.steps, max_seconds=args.max_seconds, hidden_size=args.hidden_size,
+        depth=args.depth, num_heads=args.num_heads, patch_size=args.patch_size,
+        lr=args.lr, sample_every=args.sample_every, save_every=args.save_every,
+        resume_path=args.resume, seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()

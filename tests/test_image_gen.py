@@ -1,0 +1,136 @@
+import json
+import numpy as np
+from PIL import Image
+import torch
+
+from image_gen import DiT, DiTConfig, flow_matching_loss, sample_flow
+from image_gen.components import FrozenSiglipText, preprocess_pil, save_image_grid
+from image_gen.train import train_image_gen
+
+
+def test_dit_2d_rope_resolution_flexible_and_text_modes():
+    cfg = DiTConfig(in_channels=4, patch_size=2, hidden_size=64, depth=2, num_heads=4, text_dim=32)
+    model = DiT(cfg)
+
+    # Pooled text (B, D) at 16x16 latent (128x128 RGB)
+    x16 = torch.randn(2, 4, 16, 16)
+    t = torch.rand(2)
+    txt_pooled = torch.randn(2, 32)
+    v16 = model(x16, t, txt_pooled)
+    assert v16.shape == x16.shape
+
+    # Same model handles 32x32 latent (256x256 RGB) + sequence text (B, L, D)
+    x32 = torch.randn(2, 4, 32, 32)
+    txt_seq = torch.randn(2, 5, 32)
+    mask = torch.ones(2, 5, dtype=torch.bool)
+    mask[1, 3:] = False
+    v32 = model(x32, t, txt_seq, text_mask=mask)
+    assert v32.shape == x32.shape
+
+
+def test_flow_matching_loss_and_sampler():
+    torch.manual_seed(0)
+    cfg = DiTConfig(in_channels=4, patch_size=2, hidden_size=64, depth=2, num_heads=4, text_dim=16)
+    model = DiT(cfg)
+    x0 = torch.randn(2, 4, 8, 8)
+    txt = torch.randn(2, 16)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    # Step 1 updates zero-initialized final_proj (adaLN-Zero); step 2 flows grads to all layers.
+    loss1 = flow_matching_loss(model, x0, txt, label_drop=0.5)
+    assert torch.isfinite(loss1) and loss1.item() > 0
+    loss1.backward()
+    assert model.final_proj.weight.grad is not None and model.final_proj.weight.grad.abs().sum() > 0
+    opt.step()
+    opt.zero_grad()
+
+    loss = flow_matching_loss(model, x0, txt, label_drop=0.5)
+    assert torch.isfinite(loss) and loss.item() > 0
+    loss.backward()
+    assert model.x_embed.weight.grad is not None and model.x_embed.weight.grad.abs().sum() > 0
+    assert model.text_proj.weight.grad is not None and model.text_proj.weight.grad.abs().sum() > 0
+    assert model.final_proj.weight.grad is not None
+
+    gen = torch.Generator().manual_seed(7)
+    s_heun = sample_flow(model, (2, 4, 8, 8), txt, steps=4, guidance=3.0, method="heun", generator=gen)
+    s_euler = sample_flow(model, (2, 4, 8, 8), txt, steps=4, guidance=1.0, method="euler", generator=gen)
+    assert s_heun.shape == (2, 4, 8, 8) and torch.isfinite(s_heun).all()
+    assert s_euler.shape == (2, 4, 8, 8) and torch.isfinite(s_euler).all()
+
+
+def test_components_preprocess_cache_and_grid(tmp_path):
+    raw = Image.new("RGB", (80, 60), (220, 80, 40))
+    t = preprocess_pil(raw, size=64)
+    assert t.shape == (3, 64, 64) and t.min() >= -1.0 and t.max() <= 1.0
+
+    calls = []
+
+    class FakeSig:
+        def texts(self, prompts):
+            calls.extend(prompts)
+            return np.stack([np.ones(8, dtype=np.float32) * (i + 1) for i in range(len(prompts))], axis=0)
+
+    enc = FrozenSiglipText(backend=FakeSig())
+    e1 = enc.encode(["Red Cat", "red cat", "blue dog"])
+    e2 = enc.encode(["RED CAT"])
+    assert e1.shape == (3, 8) and torch.allclose(e1[0], e1[1]) and torch.allclose(e1[0], e2[0])
+    assert len(calls) == 2
+
+    out_png = tmp_path / "grid.png"
+    save_image_grid([raw, raw, raw], ["a", "b", "c"], str(out_png), cols=2)
+    assert out_png.exists() and Image.open(out_png).size[0] > 80
+
+
+def test_train_image_gen_smoke_and_resume(tmp_path):
+    class FakeVAE:
+        latent_channels = 4
+
+        def encode(self, rgb):
+            # Downsample 8x via simple average pooling + pad to 4 channels.
+            z = torch.nn.functional.avg_pool2d(rgb, 8)
+            return torch.cat([z, z[:, :1]], dim=1)
+
+        def decode(self, lat):
+            rgb = lat[:, :3].clamp(-1.0, 1.0)
+            rgb = torch.nn.functional.interpolate(rgb, scale_factor=8, mode="nearest")
+            arr = ((rgb + 1.0) * 127.5).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+            return [Image.fromarray(a, mode="RGB") for a in arr]
+
+    class FakeTxt:
+        dim = 16
+
+        def encode(self, prompts):
+            out = []
+            for p in prompts:
+                rng = np.random.default_rng(sum(ord(c) for c in p))
+                out.append(rng.normal(size=16).astype(np.float32))
+            return torch.from_numpy(np.stack(out, axis=0))
+
+    def fake_stream():
+        while True:
+            yield torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0), ["orange cat", "red apple"]
+
+    out_dir = tmp_path / "ig_run"
+    ckpt = train_image_gen(
+        out_dir=str(out_dir), image_size=64, batch_size=2, steps=4,
+        hidden_size=64, depth=2, num_heads=4, patch_size=2,
+        ema_every=2, sample_every=4, save_every=4, sample_steps=2, print_every=2,
+        vae=FakeVAE(), text_encoder=FakeTxt(), batch_iter=fake_stream(),
+        prompts=["orange cat", "red apple"],
+    )
+    assert (out_dir / "samples.png").exists()
+    rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
+    assert len(rows) >= 2 and all(np.isfinite(r["flow_loss"]) for r in rows)
+    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    assert state["step"] == 4 and state["ema_updates"] == 2
+
+    # Resume for 2 more steps and verify global_step advances cleanly to 6.
+    ckpt2 = train_image_gen(
+        out_dir=str(out_dir), image_size=64, batch_size=2, steps=2,
+        hidden_size=64, depth=2, num_heads=4, patch_size=2,
+        ema_every=2, sample_every=2, save_every=2, sample_steps=2, print_every=1,
+        vae=FakeVAE(), text_encoder=FakeTxt(), batch_iter=fake_stream(),
+        prompts=["orange cat", "red apple"],
+    )
+    state2 = torch.load(ckpt2, map_location="cpu", weights_only=False)
+    assert state2["step"] == 6 and state2["ema_updates"] == 3
