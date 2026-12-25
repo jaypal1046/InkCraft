@@ -337,6 +337,11 @@ def test_kaggle_train_v2_cpu_smoke(tmp_path, monkeypatch, capsys):
     assert resumed["step"] == 4 and resumed["curriculum_version"] == 3
     assert (out_dir / "baseline-evaluation.json").exists()
     assert (out_dir / "best-evaluation.json").exists()
+    import json
+    best_eval = json.loads((out_dir / "best-evaluation.json").read_text(encoding="utf-8"))
+    assert best_eval.get("guidance") == 2.0
+    metrics_lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(r["kind"] == "eval" for r in metrics_lines) and any(r["kind"] == "val" for r in metrics_lines)
 
 
 def test_rasterize_points_channels_and_styled_rgb():

@@ -194,6 +194,7 @@ def train_kaggle_v2(
     adapt_bytes=True,
     cnn_loss=True,
     siglip_eval=False,
+    eval_guidance=None,
     print_every=10,
     seed=0,
     max_seconds=None,
@@ -241,6 +242,14 @@ def train_kaggle_v2(
     latest_pt = os.path.join(out_dir, "ckpt_latest.pt")
     best_pt = os.path.join(out_dir, "inkcraft_v2_best.pt")
     best_npz = os.path.join(out_dir, "inkcraft_v2_best.npz")
+    metrics_path = os.path.join(out_dir, "metrics.jsonl")
+
+    def append_metrics(entry):
+        if not is_main:
+            return
+        row = {"ts": round(time.time(), 1), **entry}
+        with open(metrics_path, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps(row) + "\n")
 
     if resume_path is None and os.path.exists(latest_pt):
         resume_path = latest_pt
@@ -546,10 +555,13 @@ def train_kaggle_v2(
             sample = benchmark_sample(val_groups)
             ctx = torch.stack([torch.from_numpy(lbl_enc.encode(r["label"])) for r in sample]).to(dev)
             src = torch.tensor([sources.index(r["source"]) for r in sample], device=dev)
+            guidance = (2.0 if data_cfg.label_drop > 0 else 1.0) if eval_guidance is None else float(eval_guidance)
+            blank = torch.from_numpy(lbl_enc.encode(""))[None].to(dev) if guidance != 1.0 else None
             with torch.amp.autocast("cuda", enabled=use_amp):
                 generated = model.generate(torch.full((len(sample), 1), v2_tok.BOS, device=dev, dtype=torch.long),
                     ctx, max_seq - 1, temperature=.5, top_k=8, end_token=v2_tok.END,
-                    pad_token=v2_tok.PAD, source=src, generator=torch.Generator(device=dev).manual_seed(5))
+                    pad_token=v2_tok.PAD, source=src, guidance=guidance, blank=blank,
+                    generator=torch.Generator(device=dev).manual_seed(5))
             rows, drawings, pred_styleds = [], [], []
             for rec, out in zip(sample, generated.cpu().numpy()):
                 gen = out[1:]
@@ -590,7 +602,7 @@ def train_kaggle_v2(
             combined = mean_loss + (1 - visual) + .5 * (1 - completion)
             report = {"step": global_step if eval_step is None else eval_step, "curriculum_version": curriculum_version,
                       "val_loss": losses, "macro_loss": mean_loss, "visual_proxy": visual,
-                      "completion_rate": completion, "selection_score": combined,
+                      "completion_rate": completion, "selection_score": combined, "guidance": guidance,
                       "by_source": metrics, "samples": rows}
             if siglip_summary is not None:
                 report["siglip"] = siglip_summary
@@ -598,6 +610,16 @@ def train_kaggle_v2(
             save_v2_svg(drawings, 2, os.path.join(out_dir, "evaluation.svg"))
             with open(os.path.join(out_dir, "evaluation.json"), "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2)
+            append_metrics({
+                "kind": "eval",
+                "step": report["step"],
+                "macro_loss": round(mean_loss, 5),
+                "visual_proxy": round(visual, 5),
+                "completion_rate": round(completion, 5),
+                "selection_score": round(combined, 5),
+                "guidance": guidance,
+                **({"siglip": siglip_summary} if siglip_summary is not None else {}),
+            })
             return mean_loss, combined
 
     # Compare the previous best export with the new protocol before changing it.
@@ -763,6 +785,18 @@ def train_kaggle_v2(
                     save_latest(b_idx + int(batch_done), 0 if batch_done else s)
 
                     elapsed_m = (time.time() - t_start) / 60.0
+                    append_metrics({
+                        "kind": "val",
+                        "step": global_step,
+                        "batch_idx": b_idx + 1,
+                        "elapsed_m": round(elapsed_m, 2),
+                        "train_loss": round(float(loss.item()), 5),
+                        "val_loss": round(float(val_l), 5),
+                        "lr": float(lr * mult),
+                        "replay_train": len(replay_train),
+                        "replay_val": len(replay_val),
+                        "saved_best": bool(tag),
+                    })
                     pen_str = f" | penalized={len(mistakes_seen)}({','.join(mistakes_seen[-3:])})"
                     mistakes_seen.clear()
                     print(
@@ -817,6 +851,7 @@ def main():
     ap.add_argument("--adapt_bytes", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--cnn_loss", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--siglip-eval", action="store_true", help="Score generated RGB drawings with SigLIP during evaluation")
+    ap.add_argument("--eval-guidance", type=float, default=None, help="CFG guidance scale for generated eval (default 2.0 when label_drop > 0)")
     ap.add_argument("--print_every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-seconds", type=int, help="Keep training until this many seconds have elapsed")
@@ -852,6 +887,7 @@ def main():
         adapt_bytes=args.adapt_bytes,
         cnn_loss=args.cnn_loss,
         siglip_eval=args.siglip_eval,
+        eval_guidance=args.eval_guidance,
         print_every=args.print_every,
         seed=args.seed,
         max_seconds=args.max_seconds,

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATASET_SLUG = "inkcraft-v2-checkpoints"
 OUTPUT_FILES = ("ckpt_latest.pt", "inkcraft_v2_best.pt", "inkcraft_v2_best.npz", "run.json")
 EVALUATION_FILES = ("best-evaluation.json", "best-evaluation.svg")
-OPTIONAL_OUTPUT_FILES = (*EVALUATION_FILES, "baseline-evaluation.json", "baseline-evaluation.svg")
+OPTIONAL_OUTPUT_FILES = (*EVALUATION_FILES, "baseline-evaluation.json", "baseline-evaluation.svg", "metrics.jsonl")
 
 
 def cli(*args, allow_missing=False):
@@ -46,7 +46,7 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists):
     outputs = work / "outputs"
     outputs.mkdir()
     cli("kernels", "output", kernel, "-p", str(outputs),
-        "--file-pattern", r"(^|/)(ckpt_latest\.pt|inkcraft_v2_best\.pt|inkcraft_v2_best\.npz|run\.json|(?:best|baseline)-evaluation\.(?:json|svg))$")
+        "--file-pattern", r"(^|/)(ckpt_latest\.pt|inkcraft_v2_best\.pt|inkcraft_v2_best\.npz|run\.json|metrics\.jsonl|(?:best|baseline)-evaluation\.(?:json|svg))$")
     staged = work / "checkpoint"
     staged.mkdir()
     for name in OUTPUT_FILES:
@@ -110,7 +110,7 @@ if {bool(dataset)!r}:
     args.extend(["--resume", str(checkpoint)])
     for name in ("inkcraft_v2_best.pt", "inkcraft_v2_best.npz"):
         shutil.copy2(checkpoint.parent / name, out / name)
-    for name in {EVALUATION_FILES!r}:
+    for name in {(*EVALUATION_FILES, "metrics.jsonl")!r}:
         if (checkpoint.parent / name).is_file():
             shutil.copy2(checkpoint.parent / name, out / name)
 if {smoke!r}:
