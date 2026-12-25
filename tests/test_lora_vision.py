@@ -345,6 +345,20 @@ def test_kaggle_train_v2_cpu_smoke(tmp_path, monkeypatch, capsys):
     metrics_lines = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert any(r["kind"] == "eval" for r in metrics_lines) and any(r["kind"] == "val" for r in metrics_lines)
 
+    # Simulate a drifted checkpoint far past inkcraft_v2_best.pt and confirm stale rewind recovers best step.
+    drifted = torch.load(out_dir / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+    drifted["step"] = 100
+    drifted["batch_step"] = 0
+    torch.save(drifted, out_dir / "ckpt_latest.pt")
+    best_step = torch.load(out_dir / "inkcraft_v2_best.pt", map_location="cpu", weights_only=False)["step"]
+    KV2.train_kaggle_v2(
+        out_dir=str(out_dir), batches=3, batch_items=6, steps_per_batch=2,
+        batch_size=2, max_seq=640, rewind_stale_steps=10, print_every=1,
+    )
+    rewound = torch.load(out_dir / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+    assert rewound["step"] == best_step + 2
+    assert "Rewound stale checkpoint from step 100" in capsys.readouterr().out
+
 
 def test_rasterize_points_channels_and_styled_rgb():
     from tools.comic_v2 import PALETTE, SHAPE_FILL_STROKE, SHAPE_STROKE, TECH_BOLD, _normalize_styled

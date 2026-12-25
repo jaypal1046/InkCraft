@@ -180,11 +180,13 @@ def train_kaggle_v2(
     penalty_weight=0.02,
     penalty_every=60,
     replay_max=6000,
+    char_weight=0.10,
     dropout=0.05,
     pen_pos_jitter=4,
     ema_decay=0.995,
     ema_every=10,
     lr_half_life=150_000,
+    rewind_stale_steps=0,
     resume_path=None,
     from_sketch=None,
     use_lora=True,
@@ -330,6 +332,32 @@ def train_kaggle_v2(
         if "optimizers" in saved:
             for opt, st in zip(optimizers, saved["optimizers"]):
                 opt.load_state_dict(st)
+        # Optional self-healing rewind: if ckpt_latest drifted far past the best saved checkpoint
+        # without beating it (e.g. Version 5: 197k vs 85k), recover best weights & reset stale moments.
+        if rewind_stale_steps and os.path.isfile(best_pt) and not L.has_lora(model):
+            prior = torch.load(best_pt, map_location="cpu", weights_only=False)
+            prior_step = prior.get("step")
+            if prior_step is not None and (global_step - int(prior_step)) > int(rewind_stale_steps):
+                cur_sd = model.state_dict()
+                pri_sd = prior.get("model", {})
+                if set(cur_sd.keys()) == set(pri_sd.keys()) and all(cur_sd[k].shape == pri_sd[k].shape for k in cur_sd):
+                    model.load_state_dict({k: v.to(dev) for k, v in pri_sd.items()})
+                    global_step = int(prior_step)
+                    saved.pop("ema_model", None)
+                    saved["ema_updates"] = 0
+                    if L.has_lora(model):
+                        optimizers = L.make_lora_optimizer(model, lr=lr, weight_decay=0.01)
+                    else:
+                        optimizers = P.make_optimizers(model, train_cfg)
+                    if spatial_head is not None:
+                        optimizers[0].add_param_group({"params": list(spatial_head.parameters()), "lr": lr, "initial_lr": lr, "weight_decay": 0.0})
+                    if is_main:
+                        print(
+                            f"Rewound stale checkpoint from step {saved.get('step')} -> best step {global_step} "
+                            f"(reset optimizer moments and EMA)",
+                            flush=True,
+                        )
+            del prior
     elif from_sketch and os.path.exists(from_sketch):
         saved_sk = P.read_checkpoint(from_sketch, device="cpu")
         merges = saved_sk["merges"]
@@ -510,7 +538,7 @@ def train_kaggle_v2(
     def make_batch(pool, n_b, b_rng, augment=True, exact=False):
         xs, ys, ctxs, srcs = [], [], [], []
         for j in range(n_b):
-            rec = pool[j] if exact else balanced_pick(pool, b_rng)
+            rec = pool[j] if exact else balanced_pick(pool, b_rng, character_weight=char_weight)
             allow_flip = augment and _can_flip_label(rec["label"])
             st_use = _augment_styled(rec["styled"], b_rng, allow_flip=allow_flip) if augment else rec["styled"]
             toks = v2_tok.encode_styled(st_use)
@@ -849,6 +877,8 @@ def main():
     ap.add_argument("--penalty_weight", type=float, default=0.02)
     ap.add_argument("--penalty_every", type=int, default=60, help="Run rollout mistake shaping every N steps (0 disables)")
     ap.add_argument("--replay_max", type=int, default=6000, help="Total label-balanced replay buffer size across sources")
+    ap.add_argument("--char-weight", type=float, default=0.10, help="Sampling share for procedural character rigs in balanced_pick")
+    ap.add_argument("--rewind-stale-steps", type=int, default=0, help="If >0 and resume is >N steps past inkcraft_v2_best.pt, rewind to best weights")
     ap.add_argument("--dropout", type=float, default=0.05)
     ap.add_argument("--pen_pos_jitter", type=int, default=4)
     ap.add_argument("--ema_decay", type=float, default=0.995, help="EMA decay per step (0 disables)")
@@ -887,6 +917,8 @@ def main():
         penalty_weight=args.penalty_weight,
         penalty_every=args.penalty_every,
         replay_max=args.replay_max,
+        char_weight=args.char_weight,
+        rewind_stale_steps=args.rewind_stale_steps,
         dropout=args.dropout,
         pen_pos_jitter=args.pen_pos_jitter,
         ema_decay=args.ema_decay,
