@@ -79,6 +79,7 @@ class ModelConfig:
     cnn_cond: bool = False
     cnn_channels: int = 3
     cnn_grid: int = 4
+    canvas_feedback: bool = False
 
 
 @dataclass
@@ -996,6 +997,9 @@ class InkTransformer(nn.Module):
         if cfg.cnn_cond:
             from vision import StrokeCNN
             self.ref_cnn = StrokeCNN(cfg.cnn_channels, cfg.n_embd, grid=cfg.cnn_grid)
+        if cfg.canvas_feedback:
+            from vision import StrokeCNN
+            self.canvas_cnn = StrokeCNN(1, cfg.n_embd, grid=cfg.cnn_grid)
         self.init_weights()
         print(f"InkTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
 
@@ -1039,7 +1043,7 @@ class InkTransformer(nn.Module):
             mask = torch.cat([mask, flags.any(1, keepdim=True)], 1)
         return c, mask
 
-    def encode_context(self, context, source=None, ref_image=None):
+    def encode_context(self, context, source=None, ref_image=None, canvas_image=None):
         c, mask = self.told_vectors(context) if context.is_floating_point() else self.told_bytes(context)
         if self.cfg.cnn_cond:
             if ref_image is not None:
@@ -1052,6 +1056,17 @@ class InkTransformer(nn.Module):
                 vis_mask = mask.new_zeros(mask.size(0), vis.size(1))
             c = torch.cat([c, vis], dim=1)
             mask = torch.cat([mask, vis_mask], dim=1)
+        if self.cfg.canvas_feedback:
+            if canvas_image is not None:
+                can_in = canvas_image.to(device=c.device, dtype=c.dtype)
+                has_can = can_in.abs().amax(dim=(1, 2, 3)) > 0
+                c_vis = self.canvas_cnn(can_in)
+                c_vis_mask = has_can[:, None].expand(-1, c_vis.size(1))
+            else:
+                c_vis = c.new_zeros(c.size(0), self.cfg.cnn_grid * self.cfg.cnn_grid, c.size(2))
+                c_vis_mask = mask.new_zeros(mask.size(0), c_vis.size(1))
+            c = torch.cat([c, c_vis], dim=1)
+            mask = torch.cat([mask, c_vis_mask], dim=1)
         if self.cfg.n_sources > 0:
             w = torch.zeros(len(context), dtype=torch.long, device=context.device) if source is None else source
             if self.training or self.cfg.source_dropout >= 1:
@@ -1069,7 +1084,7 @@ class InkTransformer(nn.Module):
         out = 15 * torch.tanh(self.head(h) / 15)
         return (out, h) if return_hidden else out
 
-    def forward(self, idx, context, targets=None, source=None, ref_image=None, return_hidden=False):
+    def forward(self, idx, context, targets=None, source=None, ref_image=None, canvas_image=None, return_hidden=False):
         B, T = idx.shape
         assert T <= self.cfg.block_size, f"sequence length {T} > block size {self.cfg.block_size}"
         pen_xy = self.pen_deltas[idx].cumsum(dim=1)
@@ -1079,8 +1094,12 @@ class InkTransformer(nn.Module):
         head_dim = self.cfg.n_embd // self.cfg.n_head
         rotary = (pen_rotary_tables(torch.arange(T, device=idx.device), pen_xy, head_dim) if self.cfg.pen_rotary
                   else rotary_tables(T, head_dim, idx.device))
-        res = self.logits(self.embed(idx, pen_xy), *self.encode_context(context, source, ref_image=ref_image),
-                          rotary, return_hidden=return_hidden)
+        res = self.logits(
+            self.embed(idx, pen_xy),
+            *self.encode_context(context, source, ref_image=ref_image, canvas_image=canvas_image),
+            rotary,
+            return_hidden=return_hidden,
+        )
         logits, hidden = res if return_hidden else (res, None)
         loss = None
         if targets is not None:
@@ -1091,7 +1110,7 @@ class InkTransformer(nn.Module):
     @torch.inference_mode()
     def generate(self, idx, context, max_new_tokens, temperature=1.0, top_k=None,
                  do_sample=True, end_token=None, pad_token=None, source=None, generator=None, guidance=1.0, blank=None,
-                 ref_image=None):
+                 ref_image=None, canvas_feedback_every=16):
         was_training = self.training
         self.eval()
         B, T0 = idx.shape
@@ -1113,6 +1132,13 @@ class InkTransformer(nn.Module):
         done = torch.zeros(B, dtype=torch.bool, device=dev)
         tokens = list(idx.split(1, dim=1))
         for step in range(n - 1):
+            if self.cfg.canvas_feedback and canvas_feedback_every > 0 and step >= T0 and step % canvas_feedback_every == 0:
+                from vision import render_causal_canvas
+                so_far = torch.cat(tokens, dim=1)
+                can_img = render_causal_canvas(so_far, self.pen_deltas, down_id=DOWN, up_id=UP, size=32)
+                if G == 2:
+                    can_img = torch.cat([can_img, torch.zeros_like(can_img)], dim=0)
+                c, ctx_mask = self.encode_context(context, source, ref_image=ref_image, canvas_image=can_img)
             pen_xy = pen_xy + self.pen_deltas[tokens[step]]
             if self.cfg.pen_rotary:
                 rotary = pen_rotary_tables(t, pen_xy, head_dim)

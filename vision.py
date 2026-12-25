@@ -294,6 +294,55 @@ class SoftVisualLoss(nn.Module):
         """Backwards-compatible 1-channel differentiable segment splat onto (B, 1, H, W)."""
         return self.splat_segments(xy, weights, n_sub=3, size=self.canvas_size)
 
+    def splat_filled_regions(
+        self,
+        xy: torch.Tensor,
+        x_tokens: torch.Tensor,
+        pen_down: torch.Tensor,
+        fill_weights: torch.Tensor,
+        down_id: int = 8,
+        n_fan: int = 3,
+        size: int = None,
+    ) -> torch.Tensor:
+        """Differentiably approximate filled stroke interiors via radial fan splats toward each stroke centroid."""
+        B, T, _ = xy.shape
+        H = W = int(self.canvas_size if size is None else size)
+        active = pen_down.float() * fill_weights.clamp(0.0, 1.0)
+        if not (active > 0).any():
+            return xy.new_zeros(B, 1, H, W)
+
+        # Group points by stroke index (incremented at each DOWN token).
+        stroke_id = (x_tokens == down_id).long().cumsum(dim=1).clamp(min=0)
+        max_s = int(stroke_id.max().item()) + 1
+        a_mask = (active > 0).float().unsqueeze(-1)
+        sum_xy = xy.new_zeros(B, max_s, 2)
+        cnt = xy.new_zeros(B, max_s, 1)
+        sid_2 = stroke_id.unsqueeze(-1).expand(-1, -1, 2)
+        sid_1 = stroke_id.unsqueeze(-1)
+        sum_xy.scatter_add_(1, sid_2, xy * a_mask)
+        cnt.scatter_add_(1, sid_1, a_mask)
+        centroids = (sum_xy / cnt.clamp_min(1.0)).gather(1, sid_2)
+
+        # Radial fan samples between each boundary vertex and its stroke centroid.
+        t_vals = torch.linspace(0.25, 0.80, n_fan, device=xy.device, dtype=xy.dtype).view(1, 1, n_fan, 1)
+        fan_xy = (xy.unsqueeze(2) + (centroids - xy).unsqueeze(2) * t_vals).reshape(B, T * n_fan, 2)
+        fan_w = active.unsqueeze(-1).expand(-1, -1, n_fan).reshape(B, T * n_fan)
+
+        # Splat directly as interior occupancy points (no extra segment bridging across gaps).
+        px = ((fan_xy[..., 0] + 1.0) * 0.5 * (W - 1)).clamp(0.0, W - 1.001)
+        py = ((fan_xy[..., 1] + 1.0) * 0.5 * (H - 1)).clamp(0.0, H - 1.001)
+        x0, y0 = px.floor().long(), py.floor().long()
+        x1, y1 = (x0 + 1).clamp(max=W - 1), (y0 + 1).clamp(max=H - 1)
+        fx, fy = px - x0.float(), py - y0.float()
+
+        flat = xy.new_zeros(B, H * W)
+        flat.scatter_add_(1, y0 * W + x0, fan_w * (1.0 - fx) * (1.0 - fy))
+        flat.scatter_add_(1, y0 * W + x1, fan_w * fx * (1.0 - fy))
+        flat.scatter_add_(1, y1 * W + x0, fan_w * (1.0 - fx) * fy)
+        flat.scatter_add_(1, y1 * W + x1, fan_w * fx * fy)
+        canvas = torch.tanh(flat.view(B, 1, H, W))
+        return F.conv2d(canvas, self.gauss.to(canvas.dtype), padding=2)
+
     def _style_loss_and_weights(self, logits_f: torch.Tensor, x_tokens: torch.Tensor, safe_y: torch.Tensor,
                                 valid: torch.Tensor, style_base: int):
         """Return (direct_style_loss, gt_5ch_weights, pred_5ch_weights) for V2 tech/shape/color tokens."""
@@ -364,6 +413,7 @@ class SoftVisualLoss(nn.Module):
         global_weight: float = 0.10,
         style_base: int = None,
         style_weight: float = 0.10,
+        fill_weight: float = 0.08,
     ):
         """Compute local + global differentiable 2D segment/CNN loss (+ optional V2 style/color/fill) & gt_canvas."""
         valid = targets >= 0
@@ -455,7 +505,7 @@ class SoftVisualLoss(nn.Module):
             glob_loss = F.l1_loss(p_glob, g_glob) + 0.5 * (1.0 - (2.0 * g_inter / g_union)).mean()
             total_visual = total_visual + global_weight * glob_loss
 
-        # 5. Optional V2 style/color/fill/thickness visual loss
+        # 5. Optional V2 style/color/fill/thickness visual loss + interior filled-polygon loss
         if style_base is not None and style_weight > 0 and logits_f.size(-1) >= int(style_base) + 19:
             direct_style, gt_5, pred_5 = self._style_loss_and_weights(logits_f, x_tokens, safe_y, valid, style_base)
             mask_u = ink_w.unsqueeze(-1)
@@ -463,6 +513,17 @@ class SoftVisualLoss(nn.Module):
             with torch.no_grad():
                 g_style = self.splat_segments(gt_norm, gt_5 * mask_u, n_sub=2, size=self.canvas_size)
             total_visual = total_visual + style_weight * (direct_style + F.l1_loss(p_style, g_style))
+            if fill_weight > 0:
+                gt_fill_w = (gt_5[..., 4] / gt_5[..., 0].clamp_min(1e-4)).clamp(0.0, 1.0)
+                pred_fill_w = (pred_5[..., 4] / pred_5[..., 0].clamp_min(1e-4)).clamp(0.0, 1.0)
+                if (gt_fill_w * ink_w > 0).any():
+                    p_fill = self.splat_filled_regions(pred_norm, x_tokens, pen_down, pred_fill_w, down_id=down_id)
+                    with torch.no_grad():
+                        g_fill = self.splat_filled_regions(gt_norm, x_tokens, pen_down, gt_fill_w, down_id=down_id)
+                    f_inter = (p_fill * g_fill).sum(dim=(1, 2, 3))
+                    f_union = (p_fill + g_fill).sum(dim=(1, 2, 3)).clamp_min(1e-4)
+                    fill_loss = F.l1_loss(p_fill, g_fill) + 0.5 * (1.0 - (2.0 * f_inter / f_union)).mean()
+                    total_visual = total_visual + fill_weight * fill_loss
 
         return total_visual, gt_canvas.detach()
 
@@ -642,3 +703,46 @@ class SiglipVisualScorer:
             ref_sims = [float(v) for v in np.sum(pred_vecs * ref_vecs, axis=-1)]
 
         return [{"text_sim": float(ts), "ref_sim": rs} for ts, rs in zip(text_sims, ref_sims)]
+
+
+@torch.no_grad()
+def render_causal_canvas(
+    tokens: torch.Tensor,
+    pen_deltas: torch.Tensor,
+    down_id: int = 8,
+    up_id: int = 9,
+    size: int = 32,
+) -> torch.Tensor:
+    """Fast GPU ink-so-far rasterizer: maps a token prefix (B, T) to a normalized (B, 1, size, size) canvas."""
+    B, T = tokens.shape
+    H = W = int(size)
+    if T == 0:
+        return tokens.new_zeros((B, 1, H, W), dtype=torch.float32)
+
+    xy = pen_deltas[tokens].float().cumsum(dim=1)
+    is_down = (tokens == down_id).int() - (tokens == up_id).int()
+    ink = (is_down.cumsum(dim=1) > 0).float()
+
+    # Fixed generous canvas normalization so partial strokes stay stable as more strokes arrive.
+    has_ink = ink.any(dim=1)
+    lo = xy.amin(dim=1, keepdim=True)
+    hi = xy.amax(dim=1, keepdim=True)
+    center = 0.5 * (lo + hi)
+    span = (hi - lo).amax(dim=-1, keepdim=True).clamp_min(16.0) * 0.58
+    norm = ((xy - center) / span).clamp(-0.95, 0.95)
+
+    px = ((norm[..., 0] + 1.0) * 0.5 * (W - 1)).clamp(0.0, W - 1.001)
+    py = ((norm[..., 1] + 1.0) * 0.5 * (H - 1)).clamp(0.0, H - 1.001)
+    x0, y0 = px.floor().long(), py.floor().long()
+    x1, y1 = (x0 + 1).clamp(max=W - 1), (y0 + 1).clamp(max=H - 1)
+    fx, fy = px - x0.float(), py - y0.float()
+
+    flat = xy.new_zeros(B, H * W)
+    flat.scatter_add_(1, y0 * W + x0, ink * (1.0 - fx) * (1.0 - fy))
+    flat.scatter_add_(1, y0 * W + x1, ink * fx * (1.0 - fy))
+    flat.scatter_add_(1, y1 * W + x0, ink * (1.0 - fx) * fy)
+    flat.scatter_add_(1, y1 * W + x1, ink * fx * fy)
+    canvas = torch.tanh(flat.view(B, 1, H, W))
+    gauss = _gaussian_kernel(5, 1.1).to(device=canvas.device, dtype=canvas.dtype)
+    out = F.conv2d(canvas, gauss, padding=2)
+    return out * has_ink.float().view(B, 1, 1, 1)
