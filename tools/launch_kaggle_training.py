@@ -120,7 +120,16 @@ else:
 with tempfile.TemporaryDirectory() as directory:
     with zipfile.ZipFile(io.BytesIO(base64.b64decode({payload!r}))) as archive:
         archive.extractall(directory)
-    subprocess.run([sys.executable, "tools/kaggle_train_v2.py", *args], cwd=directory, check=True)
+    n_gpus = 0
+    if not {smoke!r}:
+        import torch
+        n_gpus = torch.cuda.device_count()
+    if n_gpus > 1:
+        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={{n_gpus}}",
+               "tools/kaggle_train_v2.py", *args]
+    else:
+        cmd = [sys.executable, "tools/kaggle_train_v2.py", *args]
+    subprocess.run(cmd, cwd=directory, check=True)
 for name in {(*OUTPUT_FILES[:-1], *EVALUATION_FILES)!r}:
     if not (out / name).is_file():
         raise RuntimeError(f"Training finished without {{name}}")

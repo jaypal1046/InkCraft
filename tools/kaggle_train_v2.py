@@ -21,6 +21,7 @@ from dataclasses import asdict
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -105,6 +106,36 @@ def _stream_quickdraw_batch(cat, limit=120, offset=0):
     return records
 
 
+def _ddp_broadcast_obj(obj, rank, world_size):
+    if world_size <= 1:
+        return obj
+    box = [obj if rank == 0 else None]
+    dist.broadcast_object_list(box, src=0)
+    return box[0]
+
+
+def _ddp_broadcast_module(module, world_size):
+    if world_size <= 1 or module is None:
+        return
+    with torch.no_grad():
+        for t in list(module.parameters()) + list(module.buffers()):
+            dist.broadcast(t.data, src=0)
+
+
+def _ddp_avg_grads(params, world_size):
+    if world_size <= 1 or not params:
+        return
+    with torch.no_grad():
+        for p in params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        flat = torch.cat([p.grad.detach().reshape(-1) for p in params])
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        flat.div_(world_size)
+        for p, avg in zip(params, flat.split([p.numel() for p in params])):
+            p.grad.copy_(avg.view_as(p))
+
+
 def _learn_initial_merges(catalogs, staging_root, grid, n_merges=512):
     """Fetch a small bootstrap sample from all sources, learn fresh V2 geometric BPE merges, then delete raw SVGs."""
     bootstrap = []
@@ -161,22 +192,42 @@ def train_kaggle_v2(
 ):
     session_start = time.monotonic()
     deadline = session_start + max_seconds if max_seconds is not None else None
-    os.makedirs(out_dir, exist_ok=True)
-    staging_root = os.path.join(out_dir, "_staging")
-    dev = P.resolve_device("auto")
-    use_amp = str(dev).startswith("cuda")
+    rank = int(os.environ.get("RANK", 0))
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    is_main = rank == 0
+    if world_size > 1:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            dev = torch.device("cuda", local_rank)
+            backend = "nccl"
+        else:
+            dev = torch.device("cpu")
+            backend = "gloo"
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend)
+        use_amp = dev.type == "cuda"
+    else:
+        dev = P.resolve_device("auto")
+        use_amp = str(dev).startswith("cuda")
     if require_cuda and not use_amp:
         raise RuntimeError("Kaggle did not allocate a CUDA GPU")
-    print(f"Device: {dev} | AMP={use_amp}", flush=True)
+    if is_main:
+        os.makedirs(out_dir, exist_ok=True)
+        print(f"Device: {dev} | AMP={use_amp} | world_size={world_size}", flush=True)
+    staging_root = os.path.join(out_dir, "_staging")
 
     enabled_svg_sources = ("openmoji", "twemoji")
-    all_catalogs = _build_source_catalogs(staging_root, enabled_svg_sources)
-    catalogs = {name: [item for item in items if not svg_holdout(item)]
-                for name, items in all_catalogs.items()}
-    holdout_catalogs = {name: [item for item in items if svg_holdout(item)]
-                        for name, items in all_catalogs.items()}
+    if is_main:
+        all_catalogs = _build_source_catalogs(staging_root, enabled_svg_sources)
+        catalogs = {name: [item for item in items if not svg_holdout(item)]
+                    for name, items in all_catalogs.items()}
+        holdout_catalogs = {name: [item for item in items if svg_holdout(item)]
+                            for name, items in all_catalogs.items()}
+    else:
+        catalogs, holdout_catalogs = {}, {}
     sources = ["", "openmoji", "openpeeps", "twemoji", "quickdraw"]
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(seed + rank)
 
     latest_pt = os.path.join(out_dir, "ckpt_latest.pt")
     best_pt = os.path.join(out_dir, "inkcraft_v2_best.pt")
@@ -206,7 +257,8 @@ def train_kaggle_v2(
     curriculum_version = 3
     migrated = False
     if resume_path and os.path.exists(resume_path):
-        print(f"Resuming from {resume_path}...", flush=True)
+        if is_main:
+            print(f"Resuming from {resume_path}...", flush=True)
         saved = torch.load(resume_path, map_location="cpu", weights_only=False)
         merges = saved["merges"]
         data_cfg = P.DataConfig(**saved["data_config"])
@@ -244,7 +296,8 @@ def train_kaggle_v2(
             start_batch += int(bool(saved.get("batch_step", 0)))
             saved["batch_step"] = 0
             migrated = True
-            print("Migrating v1 checkpoint: preserving weights and optimizer, rebuilding replay/validation", flush=True)
+            if is_main:
+                print("Migrating v1 checkpoint: preserving weights and optimizer, rebuilding replay/validation", flush=True)
         P.attach_pen_deltas(model, v2_tok)
         spatial_head = V.SpatialAuxHead(mcfg.n_embd, grid_size=16).to(dev) if cnn_loss else None
         if spatial_head is not None and "spatial_head" in saved:
@@ -297,7 +350,11 @@ def train_kaggle_v2(
             optimizers[0].add_param_group({"params": list(spatial_head.parameters()), "lr": lr, "initial_lr": lr, "weight_decay": 0.0})
         global_step, best_val, start_batch = 0, float("inf"), 0
     else:
-        merges, boot_recs = _learn_initial_merges(catalogs, staging_root, grid, n_merges=512)
+        if is_main:
+            merges, boot_recs = _learn_initial_merges(catalogs, staging_root, grid, n_merges=512)
+        else:
+            merges, boot_recs = None, None
+        merges, boot_recs = _ddp_broadcast_obj((merges, boot_recs), rank, world_size)
         replay_train.extend(boot_recs)
         v2_tok = V2Tokenizer(grid=grid, merges=merges)
         data_cfg = P.DataConfig(
@@ -320,33 +377,38 @@ def train_kaggle_v2(
         global_step, best_val, start_batch = 0, float("inf"), 0
 
     visual_loss_fn = V.SoftVisualLoss(canvas_size=48).to(dev) if cnn_loss else None
-    siglip_scorer = V.SiglipVisualScorer() if siglip_eval else None
+    siglip_scorer = V.SiglipVisualScorer() if (siglip_eval and is_main) else None
     tracker = V.VisualAdvantageTracker()
     penalty_warmup = max(60, total_steps // 10)
-    print(
-        f"InkCraft V2 arch: {mcfg.n_layer}L-{mcfg.n_head}H-{mcfg.n_embd}D | "
-        f"trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}",
-        flush=True,
-    )
-    if str(dev) == "cpu" and mcfg.n_embd >= 512 and batch_size >= 16:
+    _ddp_broadcast_module(model, world_size)
+    _ddp_broadcast_module(spatial_head, world_size)
+    if is_main:
         print(
-            f"  [note] Running 52M model with batch_size={batch_size} on CPU will be very slow (~15-25s/step). "
-            f"Run on Kaggle GPU or pass --batch_size 2..4 locally.",
+            f"InkCraft V2 arch: {mcfg.n_layer}L-{mcfg.n_head}H-{mcfg.n_embd}D | "
+            f"trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}",
             flush=True,
         )
+        if str(dev) == "cpu" and mcfg.n_embd >= 512 and batch_size >= 16:
+            print(
+                f"  [note] Running 52M model with batch_size={batch_size} on CPU will be very slow (~15-25s/step). "
+                f"Run on Kaggle GPU or pass --batch_size 2..4 locally.",
+                flush=True,
+            )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     if use_amp and saved.get("scaler"):
         scaler.load_state_dict(saved["scaler"])
 
     if not replay_val:
-        replay_val = character_holdout()
-        for name, items in holdout_catalogs.items():
-            # Prioritize named icon prompts, then use deterministic reserve candidates.
-            ordered = sorted(items, key=lambda item: (item[1] not in ICON_PROMPTS, item[3]))
-            recs = _download_batch_and_extract(ordered[:36], os.path.join(staging_root, f"val_{name}"))
-            replay_val.extend(sorted(recs, key=lambda r: (r["label"] not in ICON_PROMPTS, record_key(r)))[:12])
-        for cat in dict.fromkeys((*SKETCH_PROMPTS, *QUICKDRAW_CATEGORIES[:8])):
-            replay_val.extend(_stream_quickdraw_batch(cat, limit=2))
+        if is_main:
+            replay_val = character_holdout()
+            for name, items in holdout_catalogs.items():
+                # Prioritize named icon prompts, then use deterministic reserve candidates.
+                ordered = sorted(items, key=lambda item: (item[1] not in ICON_PROMPTS, item[3]))
+                recs = _download_batch_and_extract(ordered[:36], os.path.join(staging_root, f"val_{name}"))
+                replay_val.extend(sorted(recs, key=lambda r: (r["label"] not in ICON_PROMPTS, record_key(r)))[:12])
+            for cat in dict.fromkeys((*SKETCH_PROMPTS, *QUICKDRAW_CATEGORIES[:8])):
+                replay_val.extend(_stream_quickdraw_batch(cat, limit=2))
+        replay_val = _ddp_broadcast_obj(replay_val, rank, world_size)
     def fitting(records):
         return [r for r in dedupe(records) if fit_tokens(r, v2_tok, max_seq) is not None]
     replay_val = fitting(replay_val)
@@ -355,11 +417,12 @@ def train_kaggle_v2(
     val_groups = {name: [r for r in replay_val if r["source"] == name] for name in sources[1:]}
     if any(not group for group in val_groups.values()):
         raise RuntimeError("Fixed validation lacks a source; retry when all datasets are reachable")
-    print("Fixed validation counts:", {name: len(group) for name, group in val_groups.items()}, flush=True)
+    if is_main:
+        print("Fixed validation counts:", {name: len(group) for name, group in val_groups.items()}, flush=True)
     # Order is a function of the source catalog, not of restored augmentation RNG.
     svg_order = {s: np.random.default_rng(seed).permutation(len(items)) for s, items in catalogs.items()}
     stream_cycle = ["openmoji", "openpeeps", "twemoji", "quickdraw"]
-    if "rng_state" in saved:
+    if "rng_state" in saved and is_main:
         rng.bit_generator.state = saved["rng_state"]
     start_step = int(saved.get("batch_step", 0))
     if start_step and saved.get("steps_per_batch") != steps_per_batch:
@@ -530,54 +593,63 @@ def train_kaggle_v2(
     # Compare the previous best export with the new protocol before changing it.
     # Preserve the previous best weights if a new candidate is worse.
     if migrated and os.path.isfile(best_pt) and not L.has_lora(model):
-        training_weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        prior = torch.load(best_pt, map_location="cpu", weights_only=False)
-        model.load_state_dict(prior["model"])
-        _, best_val = evaluate(generate=True, eval_step=prior.get("step"))
-        for ext in ("json", "svg"):
-            shutil.copy2(os.path.join(out_dir, f"evaluation.{ext}"), os.path.join(out_dir, f"best-evaluation.{ext}"))
-            shutil.copy2(os.path.join(out_dir, f"evaluation.{ext}"), os.path.join(out_dir, f"baseline-evaluation.{ext}"))
-        model.load_state_dict(training_weights)
-        del training_weights, prior
-        print(f"Previous best checkpoint benchmark: {best_val:.4f}", flush=True)
+        if is_main:
+            training_weights = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            prior = torch.load(best_pt, map_location="cpu", weights_only=False)
+            model.load_state_dict(prior["model"])
+            _, best_val = evaluate(generate=True, eval_step=prior.get("step"))
+            for ext in ("json", "svg"):
+                shutil.copy2(os.path.join(out_dir, f"evaluation.{ext}"), os.path.join(out_dir, f"best-evaluation.{ext}"))
+                shutil.copy2(os.path.join(out_dir, f"evaluation.{ext}"), os.path.join(out_dir, f"baseline-evaluation.{ext}"))
+            model.load_state_dict(training_weights)
+            del training_weights, prior
+            print(f"Previous best checkpoint benchmark: {best_val:.4f}", flush=True)
+        best_val = _ddp_broadcast_obj(best_val, rank, world_size)
 
     t_start = time.time()
     batch_indices = count(start_batch) if deadline is not None else range(start_batch, batches)
     for b_idx in batch_indices:
-        if deadline is not None and time.monotonic() >= deadline:
+        stop_now = bool(deadline is not None and time.monotonic() >= deadline) if is_main else False
+        if _ddp_broadcast_obj(stop_now, rank, world_size):
             break
         src_name = stream_cycle[b_idx % len(stream_cycle)]
         cycle = b_idx // len(stream_cycle)
         batch_step = start_step if b_idx == start_batch else 0
         t_dl = time.time()
-        if batch_step:
-            recs = []
-            print(f"Resuming batch {b_idx + 1} from step {batch_step}", flush=True)
-        elif src_name == CHAR_SOURCE:
-            recs = character_batch(cycle + 1, batch_items, poses=TRAIN_POSES)
-            print(f"\n=== Batch {b_idx + 1} [full-body characters]: {len(recs)} original pose-labelled drawings ===", flush=True)
-        elif src_name == "quickdraw":
-            cat = QUICKDRAW_CATEGORIES[cycle % len(QUICKDRAW_CATEGORIES)]
-            b_label = f"{b_idx + 1}" if deadline is not None else f"{b_idx + 1}/{batches}"
-            print(f"\n=== Batch {b_label} [quickdraw:{cat}] ===", flush=True)
-            recs = _stream_quickdraw_batch(cat, limit=max(batch_items * 2, 40),
-                                            offset=8 + ((cycle // len(QUICKDRAW_CATEGORIES)) % 32) * max(batch_items * 2, 40))
+        if is_main:
+            if batch_step:
+                recs = []
+                print(f"Resuming batch {b_idx + 1} from step {batch_step}", flush=True)
+            elif src_name == CHAR_SOURCE:
+                recs = character_batch(cycle + 1, batch_items, poses=TRAIN_POSES)
+                print(f"\n=== Batch {b_idx + 1} [full-body characters]: {len(recs)} original pose-labelled drawings ===", flush=True)
+            elif src_name == "quickdraw":
+                cat = QUICKDRAW_CATEGORIES[cycle % len(QUICKDRAW_CATEGORIES)]
+                b_label = f"{b_idx + 1}" if deadline is not None else f"{b_idx + 1}/{batches}"
+                print(f"\n=== Batch {b_label} [quickdraw:{cat}] ===", flush=True)
+                recs = _stream_quickdraw_batch(cat, limit=max(batch_items * 2, 40),
+                                                offset=8 + ((cycle // len(QUICKDRAW_CATEGORIES)) % 32) * max(batch_items * 2, 40))
+            else:
+                items = catalogs[src_name]
+                ord_arr = svg_order[src_name]
+                slots = max(1, (len(ord_arr) + batch_items - 1) // batch_items)
+                cur = (cycle % slots) * batch_items
+                slice_ix = ord_arr[cur : cur + batch_items]
+                b_label = f"{b_idx + 1}" if deadline is not None else f"{b_idx + 1}/{batches}"
+                print(f"\n=== Batch {b_label} [{src_name}]: downloading {len(slice_ix)} SVGs -> deleting raw SVGs ===", flush=True)
+                recs = _download_batch_and_extract([items[int(k)] for k in slice_ix], os.path.join(staging_root, f"b{b_idx}"))
         else:
-            items = catalogs[src_name]
-            ord_arr = svg_order[src_name]
-            slots = max(1, (len(ord_arr) + batch_items - 1) // batch_items)
-            cur = (cycle % slots) * batch_items
-            slice_ix = ord_arr[cur : cur + batch_items]
-            b_label = f"{b_idx + 1}" if deadline is not None else f"{b_idx + 1}/{batches}"
-            print(f"\n=== Batch {b_label} [{src_name}]: downloading {len(slice_ix)} SVGs -> deleting raw SVGs ===", flush=True)
-            recs = _download_batch_and_extract([items[int(k)] for k in slice_ix], os.path.join(staging_root, f"b{b_idx}"))
+            recs = []
+        recs = _ddp_broadcast_obj(recs, rank, world_size)
 
         if not recs and not batch_step:
-            print(f"  [skip] Batch {b_idx + 1} extracted 0 drawings ({time.time() - t_dl:.1f}s)", flush=True)
+            if is_main:
+                print(f"  [skip] Batch {b_idx + 1} extracted 0 drawings ({time.time() - t_dl:.1f}s)", flush=True)
             continue
         incoming = [r for r in fitting(recs) if record_key(r) not in val_keys]
         if recs and not incoming:
-            print("  [skip] No complete training sequences fit the token budget", flush=True)
+            if is_main:
+                print("  [skip] No complete training sequences fit the token budget", flush=True)
             continue
         replay_train = dedupe(replay_train + incoming)
         # Keep label diversity per source so busy streams never evict older categories.
@@ -585,7 +657,8 @@ def train_kaggle_v2(
         replay_train = trim_replay(replay_train, sources[1:], limit)
         if not replay_train:
             continue
-        print(f"  Extracted {len(recs)} V2 drawings in {time.time() - t_dl:.1f}s | replay={len(replay_train)}/{len(replay_val)}", flush=True)
+        if is_main:
+            print(f"  Extracted {len(recs)} V2 drawings in {time.time() - t_dl:.1f}s | replay={len(replay_train)}/{len(replay_val)}", flush=True)
 
         src_pool = [r for r in replay_train if r["source"] == src_name]
         ref_inks = [S.ink_length([p for p, *_ in r["styled"] if len(p) >= 2]) for r in src_pool[-30:]]
@@ -619,7 +692,7 @@ def train_kaggle_v2(
             if src_pool and penalty_every > 0 and global_step >= penalty_warmup and global_step % penalty_every == 0:
                 pen_loss, m_list = _v2_mistake_penalty(
                     model, src_pool, v2_tok, lbl_enc, dev, ref_ink,
-                    src_id=src_id, n_rollouts=2, penalty_weight=penalty_weight, tracker=tracker,
+                    src_id=src_id, n_rollouts=max(1, 2 // world_size), penalty_weight=penalty_weight, tracker=tracker,
                 )
                 if m_list:
                     mistakes_seen.extend(m_list)
@@ -627,9 +700,10 @@ def train_kaggle_v2(
                     loss = loss + pen_loss
 
             scaler.scale(loss).backward()
+            params = [p for p in model.parameters() if p.requires_grad] + (list(spatial_head.parameters()) if spatial_head else [])
+            _ddp_avg_grads(params, world_size)
             for opt in optimizers:
                 scaler.unscale_(opt)
-            params = [p for p in model.parameters() if p.requires_grad] + (list(spatial_head.parameters()) if spatial_head else [])
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             mult = (timed_lr_multiplier(global_step, train_cfg.warmup, time.monotonic() - session_start,
                                         max_seconds, half_life_steps=lr_half_life)
@@ -643,55 +717,64 @@ def train_kaggle_v2(
             if ema_every > 0 and global_step % ema_every == 0:
                 update_ema()
 
-            if s == 1 or (print_every > 0 and s % print_every == 0):
+            if is_main and (s == 1 or (print_every > 0 and s % print_every == 0)):
                 dt = time.time() - t_step
                 per_step = dt if s == 1 else dt / print_every
                 t_step = time.time()
                 print(f"  step {s}/{steps_per_batch} (total {global_step}) | train={loss.item():.4f} | {per_step:.2f}s/step", flush=True)
 
-            time_up = deadline is not None and time.monotonic() >= deadline
+            time_up = bool(deadline is not None and time.monotonic() >= deadline) if is_main else False
+            time_up = _ddp_broadcast_obj(time_up, rank, world_size)
             if time_up or s % max(steps_per_batch // 2, 1) == 0 or s == steps_per_batch:
-                check_samples = time_up or not np.isfinite(best_val) or (b_idx % 10 == 0 and s == steps_per_batch)
-                backup = None
-                if ema_state is not None and ema_updates > 0:
-                    backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
-                    model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
-                try:
-                    val_l, combined = evaluate(generate=check_samples)
-                    tag = ""
-                    if combined is not None and combined < best_val:
-                        best_val = combined
-                        P.save_checkpoint(best_pt, model.cpu(), asdict(data_cfg), merges, step=global_step, sources=sources)
-                        model.to(dev)
-                        _export_v2_npz(best_pt, best_npz, bits=6 if mcfg.n_embd >= 512 else 8)
-                        shutil.copy2(os.path.join(out_dir, "evaluation.json"), os.path.join(out_dir, "best-evaluation.json"))
-                        shutil.copy2(os.path.join(out_dir, "evaluation.svg"), os.path.join(out_dir, "best-evaluation.svg"))
-                        tag = " | SAVED_BEST (fixed loss + visual proxy)"
-                finally:
-                    if backup is not None:
-                        model.load_state_dict(backup)
-                        del backup
-                model.train()
+                if is_main:
+                    check_samples = time_up or not np.isfinite(best_val) or (b_idx % 10 == 0 and s == steps_per_batch)
+                    backup = None
+                    if ema_state is not None and ema_updates > 0:
+                        backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                        model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
+                    try:
+                        val_l, combined = evaluate(generate=check_samples)
+                        tag = ""
+                        if combined is not None and combined < best_val:
+                            best_val = combined
+                            P.save_checkpoint(best_pt, model.cpu(), asdict(data_cfg), merges, step=global_step, sources=sources)
+                            model.to(dev)
+                            _export_v2_npz(best_pt, best_npz, bits=6 if mcfg.n_embd >= 512 else 8)
+                            shutil.copy2(os.path.join(out_dir, "evaluation.json"), os.path.join(out_dir, "best-evaluation.json"))
+                            shutil.copy2(os.path.join(out_dir, "evaluation.svg"), os.path.join(out_dir, "best-evaluation.svg"))
+                            tag = " | SAVED_BEST (fixed loss + visual proxy)"
+                    finally:
+                        if backup is not None:
+                            model.load_state_dict(backup)
+                            del backup
+                    model.train()
 
-                batch_done = s == steps_per_batch
-                save_latest(b_idx + int(batch_done), 0 if batch_done else s)
+                    batch_done = s == steps_per_batch
+                    save_latest(b_idx + int(batch_done), 0 if batch_done else s)
 
-                elapsed_m = (time.time() - t_start) / 60.0
-                pen_str = f" | penalized={len(mistakes_seen)}({','.join(mistakes_seen[-3:])})"
-                mistakes_seen.clear()
-                print(
-                    f"  step {s}/{steps_per_batch} (total {global_step}, {elapsed_m:.1f}m) | "
-                    f"train={loss.item():.4f} val={val_l:.4f} lr={lr * mult:.2e}{pen_str}{tag}",
-                    flush=True,
-                )
+                    elapsed_m = (time.time() - t_start) / 60.0
+                    pen_str = f" | penalized={len(mistakes_seen)}({','.join(mistakes_seen[-3:])})"
+                    mistakes_seen.clear()
+                    print(
+                        f"  step {s}/{steps_per_batch} (total {global_step}, {elapsed_m:.1f}m) | "
+                        f"train={loss.item():.4f} val={val_l:.4f} lr={lr * mult:.2e}{pen_str}{tag}",
+                        flush=True,
+                    )
+                else:
+                    mistakes_seen.clear()
+                if world_size > 1:
+                    dist.barrier()
             if time_up:
                 break
 
     if deadline is not None and global_step == initial_step:
         raise RuntimeError("Timed session completed without a training step. Check the data sources and time limit.")
-    if os.path.exists(staging_root):
-        shutil.rmtree(staging_root, ignore_errors=True)
-    print(f"\nKaggle training finished! Download C++ model -> {best_npz}", flush=True)
+    if is_main:
+        if os.path.exists(staging_root):
+            shutil.rmtree(staging_root, ignore_errors=True)
+        print(f"\nKaggle training finished! Download C++ model -> {best_npz}", flush=True)
+    if world_size > 1 and dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def main():
