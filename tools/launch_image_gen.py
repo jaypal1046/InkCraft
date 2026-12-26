@@ -39,29 +39,58 @@ def cli(*args, allow_missing=False):
     return output
 
 
-def publish_checkpoint(work, kernel, dataset, dataset_exists):
+def _is_valid_checkpoint(path: Path) -> bool:
+    if not path.is_file() or not path.stat().st_size or not zipfile.is_zipfile(path):
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return zf.testzip() is None and bool(zf.namelist())
+    except Exception:
+        return False
+
+
+def publish_checkpoint(work, kernel, dataset, dataset_exists, allow_rescue=False):
     outputs = work / "outputs"
     outputs.mkdir()
-    cli("kernels", "output", kernel, "-p", str(outputs),
-        "--file-pattern", r"(^|/)(ckpt_latest\.pt|samples\.png|metrics\.jsonl|run\.json)$")
+    try:
+        cli("kernels", "output", kernel, "-p", str(outputs),
+            "--file-pattern", r"(^|/)(ckpt_latest\.pt|samples\.png|metrics\.jsonl|run\.json)$")
+    except RuntimeError as exc:
+        if allow_rescue:
+            print(f"Could not download outputs from interrupted run: {exc}")
+            return False
+        raise
     staged = work / "checkpoint"
     staged.mkdir()
-    for name in OUTPUT_FILES:
+    required = ("ckpt_latest.pt",) if allow_rescue else OUTPUT_FILES
+    optional = ("samples.png", "metrics.jsonl", "run.json") if allow_rescue else OPTIONAL_OUTPUT_FILES
+    for name in required:
         matches = list(outputs.rglob(name))
         if len(matches) != 1 or not matches[0].stat().st_size:
+            if allow_rescue:
+                print(f"Interrupted run did not have a single nonempty {name}; skipping rescue.")
+                return False
             raise RuntimeError(f"Completed notebook did not return a single nonempty {name}")
+        if name == "ckpt_latest.pt" and not _is_valid_checkpoint(matches[0]):
+            if allow_rescue:
+                print("Interrupted run ckpt_latest.pt failed zip integrity check; skipping rescue.")
+                return False
+            raise RuntimeError("Completed notebook returned a corrupted ckpt_latest.pt")
         shutil.move(matches[0], staged / name)
-    for name in OPTIONAL_OUTPUT_FILES:
+    for name in optional:
         matches = list(outputs.rglob(name))
         if len(matches) == 1 and matches[0].stat().st_size:
             shutil.move(matches[0], staged / name)
+    if allow_rescue and not (staged / "run.json").is_file():
+        (staged / "run.json").write_text(json.dumps({"id": uuid.uuid4().hex, "rescued": True}), encoding="utf-8")
     marker = (staged / "run.json").read_bytes()
     (staged / "dataset-metadata.json").write_text(json.dumps({
         "id": dataset, "title": "InkCraft ImageGen Checkpoints", "licenses": [{"name": "other"}],
         "description": "Private DiT + Flow Matching checkpoints from the InkCraft ImageGen Kaggle workflow.",
     }), encoding="utf-8")
+    msg = "Rescued InkCraft ImageGen checkpoint" if allow_rescue else "Completed InkCraft ImageGen session"
     if dataset_exists:
-        print(cli("datasets", "version", "-p", str(staged), "-m", "Completed InkCraft ImageGen session"))
+        print(cli("datasets", "version", "-p", str(staged), "-m", msg))
     else:
         print(cli("datasets", "create", "-p", str(staged)))
 
@@ -70,8 +99,11 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists):
             cli("datasets", "download", dataset, "-f", "run.json", "-p", check, "--unzip", allow_missing=True)
             direct = Path(check) / "run.json"
             if direct.is_file() and direct.read_bytes() == marker:
-                return
+                return True
         time.sleep(10)
+    if allow_rescue:
+        print("Rescued dataset did not expose run.json in time; falling back.")
+        return False
     raise RuntimeError("Checkpoint dataset did not expose the uploaded run marker in time")
 
 
@@ -192,10 +224,15 @@ def main():
             if status == "complete":
                 publish_checkpoint(work, kernel, dataset, exists)
                 checkpoint = dataset
+            elif status in {"error", "cancelled", "canceled"}:
+                if publish_checkpoint(work, kernel, dataset, exists, allow_rescue=True):
+                    checkpoint = dataset
+                elif exists:
+                    checkpoint = dataset
+                else:
+                    print("No valid ImageGen checkpoint could be rescued. Starting fresh.")
             elif exists:
                 checkpoint = dataset
-            elif status is not None:
-                print("No completed ImageGen checkpoint exists yet. Starting fresh.")
 
         folder = work / "kernel"
         build_kernel(folder, kernel, title, checkpoint, args.smoke,
