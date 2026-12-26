@@ -96,7 +96,14 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists, allow_rescue=False
 
     for _ in range(24):
         with tempfile.TemporaryDirectory(dir=work) as check:
-            cli("datasets", "download", dataset, "-f", "run.json", "-p", check, "--unzip", allow_missing=True)
+            try:
+                cli("datasets", "download", dataset, "-f", "run.json", "-p", check, "--unzip", allow_missing=True)
+            except RuntimeError as exc:
+                # Newly created private Kaggle datasets can return transient 403 before becoming visible.
+                if re.search(r"\b403\b|Forbidden", str(exc), re.IGNORECASE):
+                    time.sleep(10)
+                    continue
+                raise
             direct = Path(check) / "run.json"
             if direct.is_file() and direct.read_bytes() == marker:
                 return True
