@@ -116,7 +116,7 @@ def train_image_gen(
         resume_path = latest_pt
 
     vae = vae if vae is not None else FrozenVAE(model_id=vae_id, device=dev)
-    text_enc = text_encoder if text_encoder is not None else FrozenSiglipText()
+    text_enc = text_encoder if text_encoder is not None else FrozenSiglipText(device=dev)
     text_dim = int(text_enc.dim)
     latent_ch = int(vae.latent_channels)
     latent_size = image_size // 8
@@ -194,7 +194,7 @@ def train_image_gen(
     def sample_and_save(step_num: int):
         if not is_main:
             return
-        backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        backup = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         if ema_updates > 0:
             model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
         try:

@@ -1,6 +1,9 @@
 """Frozen pretrained VAE, SigLIP text encoder wrapper, streaming dataset, and PNG contact sheet."""
 
+from collections import OrderedDict
+import gc
 import math
+import time
 import numpy as np
 from PIL import Image, ImageDraw
 import torch
@@ -50,17 +53,19 @@ class FrozenVAE:
 
 
 class FrozenSiglipText:
-    """Cached SigLIP text encoder reusing repo's vectors.Siglip (default dim=1152)."""
+    """Bounded LRU-cached SigLIP text encoder reusing repo's vectors.Siglip (default dim=1152)."""
 
-    def __init__(self, backend=None):
+    def __init__(self, backend=None, device=None, max_cache: int = 4096):
         self._backend = backend
-        self._cache = {}
+        self._device = str(device) if device is not None else None
+        self._max_cache = int(max_cache)
+        self._cache = OrderedDict()
         self._dim = None
 
     def _get(self):
         if self._backend is None:
             from vectors import Siglip
-            self._backend = Siglip()
+            self._backend = Siglip(device=self._device)
         return self._backend
 
     @property
@@ -69,18 +74,27 @@ class FrozenSiglipText:
             self._dim = int(self.encode(["a photo"]).shape[-1])
         return self._dim
 
+    def _cache_put(self, key: str, vec: np.ndarray):
+        self._cache[key] = vec
+        self._cache.move_to_end(key)
+        while self._max_cache > 0 and len(self._cache) > self._max_cache:
+            self._cache.popitem(last=False)
+
     def encode(self, prompts: list) -> torch.Tensor:
+        keys = [(p or "").strip().lower() for p in prompts]
         missing = []
-        for p in prompts:
-            k = (p or "").strip().lower()
-            if k not in self._cache:
+        for k in keys:
+            if k in self._cache:
+                self._cache.move_to_end(k)
+            else:
                 missing.append(k)
         if missing:
             unique = list(dict.fromkeys(missing))
             vecs = np.asarray(self._get().texts(unique), dtype=np.float32)
             for k, v in zip(unique, vecs):
-                self._cache[k] = v / max(float(np.linalg.norm(v)), 1e-12)
-        arr = np.stack([self._cache[(p or "").strip().lower()] for p in prompts], axis=0)
+                norm = max(float(np.linalg.norm(v)), 1e-12)
+                self._cache_put(k, v / norm)
+        arr = np.stack([self._cache[k] for k in keys], axis=0)
         self._dim = int(arr.shape[-1])
         return torch.from_numpy(arr)
 
@@ -125,10 +139,20 @@ def parse_dataset_list(dataset_spec) -> list:
     return [s.strip() for s in str(dataset_spec).split(",") if s.strip()]
 
 
+def _release_stream_memory():
+    gc.collect()
+    try:
+        import pyarrow as pa
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+
+
 def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, image_size: int, shuffle_buffer: int, seed: int):
     from datasets import load_dataset
 
     while True:
+        ds = None
         try:
             ds = load_dataset(dataset_name, split=split, streaming=True)
             if shuffle_buffer > 0:
@@ -149,10 +173,15 @@ def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, i
                     yield preprocess_pil(img, size=image_size), str(cap).strip()
                 except Exception:
                     continue
+            seed += 1
         except Exception as exc:
             print(f"  [warn] stream '{dataset_name}' interrupted ({exc}); retrying...", flush=True)
             seed += 1
+            time.sleep(2.0)
             yield None
+        finally:
+            del ds
+            _release_stream_memory()
 
 
 def stream_captioned_batches(
@@ -162,7 +191,7 @@ def stream_captioned_batches(
     text_key: str = "caption",
     image_size: int = 256,
     batch_size: int = 16,
-    shuffle_buffer: int = 500,
+    shuffle_buffer: int = 100,
     seed: int = 0,
 ):
     """Stream balanced round-robin (RGB tensor [-1,1], caption str) batches across 1+ HuggingFace datasets."""

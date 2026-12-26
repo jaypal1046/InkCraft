@@ -73,11 +73,13 @@ def test_components_preprocess_cache_and_grid(tmp_path):
         def rgb_images(self, images):
             return np.ones((len(images), 8), dtype=np.float32)
 
-    enc = FrozenSiglipText(backend=FakeSig())
+    enc = FrozenSiglipText(backend=FakeSig(), max_cache=2)
     e1 = enc.encode(["Red Cat", "red cat", "blue dog"])
     e2 = enc.encode(["RED CAT"])
     assert e1.shape == (3, 8) and torch.allclose(e1[0], e1[1]) and torch.allclose(e1[0], e2[0])
     assert len(calls) == 2
+    enc.encode(["green bird"])
+    assert len(enc._cache) == 2 and "red cat" in enc._cache and "blue dog" not in enc._cache
     img_v = enc.encode_images([raw, raw])
     assert img_v.shape == (2, 8) and torch.allclose(img_v.norm(dim=-1), torch.ones(2))
 
