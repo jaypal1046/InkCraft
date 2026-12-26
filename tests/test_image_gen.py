@@ -154,3 +154,25 @@ def test_default_multi_source_dataset_parsing():
     assert len(DEFAULT_DATASETS) == 3
     assert parse_dataset_list(",".join(DEFAULT_DATASETS)) == list(DEFAULT_DATASETS)
     assert parse_dataset_list("  a/one , b/two , ") == ["a/one", "b/two"]
+
+
+def test_sample_cli_helper_generates_png(tmp_path):
+    from image_gen.sample import generate_images
+
+    cfg = DiTConfig(in_channels=4, patch_size=2, hidden_size=32, depth=1, num_heads=4, text_dim=8)
+    model = DiT(cfg)
+    ckpt = tmp_path / "tiny.pt"
+    torch.save({"config": cfg.__dict__, "model": model.state_dict(), "ema_model": model.state_dict(), "step": 5}, ckpt)
+
+    class FakeVAE:
+        def decode(self, lat):
+            return [Image.new("RGB", (64, 64), (100, 150, 200)) for _ in range(lat.size(0))]
+
+    class FakeTxt:
+        def encode(self, prompts):
+            return torch.randn(len(prompts), 8)
+
+    out_png = tmp_path / "out.png"
+    res = generate_images(str(ckpt), ["cat", "dog"], out_path=str(out_png), image_size=64, steps=2,
+                          guidance=2.0, vae=FakeVAE(), text_encoder=FakeTxt())
+    assert res == str(out_png) and out_png.exists()
