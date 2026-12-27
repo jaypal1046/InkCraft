@@ -216,10 +216,11 @@ def main():
         if match is None:
             raise RuntimeError(f"Unrecognized Kaggle notebook status: {raw_status}")
         status = match[1].lower()
-    if status in {"queued", "running", "pending"}:
+    cancelled_statuses = {"cancelled", "canceled", "cancel_acknowledged"}
+    if status in {"queued", "running", "pending", "cancel_requested"}:
         print(f"{kernel} already has a {status} run")
         return
-    if status not in {None, "complete", "error", "cancelled", "canceled"}:
+    if status not in {None, "complete", "error", *cancelled_statuses}:
         raise RuntimeError(f"Unexpected Kaggle notebook status: {status}")
 
     with tempfile.TemporaryDirectory() as directory:
@@ -231,7 +232,7 @@ def main():
             if status == "complete":
                 publish_checkpoint(work, kernel, dataset, exists)
                 checkpoint = dataset
-            elif status in {"error", "cancelled", "canceled"}:
+            elif status in {"error", *cancelled_statuses}:
                 if publish_checkpoint(work, kernel, dataset, exists, allow_rescue=True):
                     checkpoint = dataset
                 elif exists:
