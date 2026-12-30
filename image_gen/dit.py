@@ -19,7 +19,8 @@ class DiTConfig:
     depth: int = 12               # Number of DiT blocks
     num_heads: int = 8            # Attention heads (must divide hidden_size, head_dim divisible by 4)
     mlp_ratio: float = 4.0        # SwiGLU hidden ratio (effective width = 2/3 * mlp_ratio * hidden_size)
-    text_dim: int = 1152          # Pretrained text embedding width (SigLIP2-SO400M = 1152)
+    text_dim: int = 1024          # Pretrained text embedding width (flan-t5-large=1024, siglip2=1152)
+    text_encoder: str = "google/flan-t5-large"
     dropout: float = 0.0
     cfg_drop_prob: float = 0.1    # Probability of dropping text conditioning during training
     arch_version: int = 2         # 1 = GELU + ungated cross-attn, 2 = SwiGLU + adaLN-gated cross-attn

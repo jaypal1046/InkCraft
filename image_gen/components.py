@@ -89,6 +89,108 @@ class _SiglipBackend:
             return np.concatenate(chunks, axis=0)
 
 
+DEFAULT_TEXT_ENCODER = "google/flan-t5-large"
+T5_MAX_TOKENS = 128
+
+
+class FrozenT5Text:
+    """Bounded LRU-cached bidirectional T5 encoder (e.g. google/flan-t5-large, d_model=1024).
+
+    Runs in FP32 even on T4 CUDA GPUs (~1.36 GB VRAM for encoder-only flan-t5-large)
+    because T5 MLP activations can overflow FP16 on Turing GPUs without BF16.
+    """
+
+    def __init__(self, model_id: str = DEFAULT_TEXT_ENCODER, backend=None, device=None,
+                 max_length: int = T5_MAX_TOKENS, max_token_cache: int = 256):
+        self.model_id = str(model_id)
+        self._backend = backend
+        self._device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.max_length = int(max_length)
+        self._max_token_cache = int(max_token_cache)
+        self._tok_cache = OrderedDict()
+        self._dim = None
+
+    def _get(self):
+        if self._backend is None:
+            from transformers import AutoTokenizer, T5EncoderModel
+
+            tok = AutoTokenizer.from_pretrained(self.model_id)
+            model = T5EncoderModel.from_pretrained(self.model_id, dtype=torch.float32).to(self._device).eval()
+            for p in model.parameters():
+                p.requires_grad_(False)
+            self._backend = (tok, model)
+        return self._backend
+
+    @property
+    def dim(self) -> int:
+        if self._dim is None:
+            seq, _ = self.encode_tokens(["a photo"])
+            self._dim = int(seq.shape[-1])
+        return self._dim
+
+    def _tok_cache_put(self, key: str, seq_fp16: np.ndarray, mask: np.ndarray):
+        self._tok_cache[key] = (seq_fp16, mask)
+        self._tok_cache.move_to_end(key)
+        while self._max_token_cache > 0 and len(self._tok_cache) > self._max_token_cache:
+            self._tok_cache.popitem(last=False)
+
+    def encode_tokens(self, prompts: list, max_length: int = None, batch: int = 32):
+        """Return per-token L2-normalized T5 states (B, L, D) float32 and valid mask (B, L) bool."""
+        ml = int(max_length or self.max_length)
+        keys = [(p or "").strip() for p in prompts]
+        missing = []
+        for k in keys:
+            if k in self._tok_cache:
+                self._tok_cache.move_to_end(k)
+            else:
+                missing.append(k)
+        if missing:
+            unique = list(dict.fromkeys(missing))
+            tok, model = self._get()
+            with torch.no_grad():
+                for k0 in range(0, len(unique), batch):
+                    chunk = unique[k0 : k0 + batch]
+                    toks = tok(
+                        chunk,
+                        padding="max_length",
+                        truncation=True,
+                        max_length=ml,
+                        return_tensors="pt",
+                    )
+                    ids = toks["input_ids"].to(self._device)
+                    attn = toks["attention_mask"].to(self._device)
+                    mask_np = attn.bool().cpu().numpy()
+                    for r in range(mask_np.shape[0]):
+                        if not mask_np[r].any():
+                            mask_np[r, 0] = True
+                            attn[r, 0] = 1
+                    hs = model(input_ids=ids, attention_mask=attn).last_hidden_state.float()
+                    hs = torch.nan_to_num(hs, nan=0.0, posinf=0.0, neginf=0.0)
+                    hs = hs / hs.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                    hs_np = hs.cpu().numpy().astype(np.float16)
+                    for k, seq, m in zip(chunk, hs_np, mask_np):
+                        self._tok_cache_put(k, seq, m)
+        seqs = np.stack([self._tok_cache[k][0] for k in keys], axis=0).astype(np.float32)
+        masks = np.stack([self._tok_cache[k][1] for k in keys], axis=0)
+        self._dim = int(seqs.shape[-1])
+        return torch.from_numpy(seqs), torch.from_numpy(masks)
+
+    def encode(self, prompts: list) -> torch.Tensor:
+        """Masked mean-pooled embedding (B, D) for compatibility with pooled callers."""
+        seqs, masks = self.encode_tokens(prompts)
+        m = masks.float().unsqueeze(-1)
+        pooled = (seqs * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+        return pooled / pooled.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+
+def make_text_encoder(model_id: str = DEFAULT_TEXT_ENCODER, device=None):
+    """Build either a T5 encoder (default flan-t5-large) or SigLIP2 text encoder."""
+    mid = str(model_id or DEFAULT_TEXT_ENCODER).strip()
+    if "siglip" in mid.lower():
+        return FrozenSiglipText(device=device)
+    return FrozenT5Text(model_id=mid, device=device)
+
+
 class FrozenSiglipText:
     """Bounded LRU-cached SigLIP2 text/image encoder (default dim=1152)."""
 

@@ -18,9 +18,11 @@ if ROOT not in sys.path:
 
 from image_gen.components import (
     DEFAULT_DATASETS,
+    DEFAULT_TEXT_ENCODER,
     FrozenSiglipText,
     FrozenVAE,
     PrefetchIterator,
+    make_text_encoder,
     save_image_grid,
     stream_captioned_batches,
 )
@@ -61,6 +63,7 @@ def train_image_gen(
     image_key: str = "image",
     text_key: str = "caption",
     vae_id: str = "madebyollin/sdxl-vae-fp16-fix",
+    text_encoder_id: str = DEFAULT_TEXT_ENCODER,
     image_size: int = 256,
     batch_size: int = 8,
     grad_accum: int = 1,
@@ -119,7 +122,8 @@ def train_image_gen(
         resume_path = latest_pt
 
     vae = vae if vae is not None else FrozenVAE(model_id=vae_id, device=dev)
-    text_enc = text_encoder if text_encoder is not None else FrozenSiglipText(device=dev)
+    text_enc = text_encoder if text_encoder is not None else make_text_encoder(text_encoder_id, device=dev)
+    eval_scorer = text_enc if hasattr(text_enc, "encode_images") else (FrozenSiglipText(device=dev) if is_main else None)
     text_dim = int(text_enc.dim)
     latent_ch = int(vae.latent_channels)
     latent_size = image_size // 8
@@ -127,14 +131,22 @@ def train_image_gen(
 
     saved = torch.load(resume_path, map_location="cpu", weights_only=False) if (resume_path and os.path.isfile(resume_path)) else {}
     target_arch = DiTConfig().arch_version
-    if saved and int(saved.get("config", {}).get("arch_version", 1)) != target_arch:
-        if is_main:
-            old_ver = int(saved.get("config", {}).get("arch_version", 1))
-            print(f"[upgrade] Incompatible checkpoint arch_version={old_ver} (need {target_arch}); starting fresh V{target_arch} run.", flush=True)
-            if os.path.isfile(metrics_path):
-                archive_path = os.path.join(out_dir, f"metrics_v{old_ver}_archive.jsonl")
-                os.replace(metrics_path, archive_path)
-        saved = {}
+    if saved:
+        old_cfg = saved.get("config", {})
+        old_ver = int(old_cfg.get("arch_version", 1))
+        old_enc = str(old_cfg.get("text_encoder", "google/siglip2-so400m-patch14-224"))
+        old_tdim = int(old_cfg.get("text_dim", text_dim))
+        if old_ver != target_arch or old_tdim != text_dim or old_enc != text_encoder_id:
+            if is_main:
+                print(
+                    f"[upgrade] Incompatible checkpoint (arch=v{old_ver}, enc={old_enc}, dim={old_tdim}; "
+                    f"need arch=v{target_arch}, enc={text_encoder_id}, dim={text_dim}); starting fresh V{target_arch} run.",
+                    flush=True,
+                )
+                if os.path.isfile(metrics_path):
+                    archive_path = os.path.join(out_dir, f"metrics_v{old_ver}_archive.jsonl")
+                    os.replace(metrics_path, archive_path)
+            saved = {}
     cfg = DiTConfig(**saved["config"]) if "config" in saved else DiTConfig(
         in_channels=latent_ch,
         patch_size=patch_size,
@@ -142,6 +154,7 @@ def train_image_gen(
         depth=depth,
         num_heads=num_heads,
         text_dim=text_dim,
+        text_encoder=text_encoder_id,
     )
     torch.manual_seed(seed + rank)
     raw_model = DiT(cfg).to(dev)
@@ -179,6 +192,7 @@ def train_image_gen(
         eff_batch = batch_size * world_size * grad_accum
         print(
             f"ImageGen DiT v{cfg.arch_version} ({cfg.depth}L-{cfg.num_heads}H-{cfg.hidden_size}D) | params={n_params:,} | "
+            f"text={cfg.text_encoder} (dim={cfg.text_dim}) | "
             f"device={dev} | world_size={world_size} | eff_batch={eff_batch} (bs={batch_size}x{world_size}x{grad_accum}) | "
             f"t_shift={t_shift} | img={image_size}px -> latent={latent_ch}x{latent_size}x{latent_size}",
             flush=True,
@@ -235,10 +249,10 @@ def train_image_gen(
             siglip_sim = None
             per_prompt = None
             is_best = False
-            if hasattr(text_enc, "encode_images"):
+            if eval_scorer is not None and hasattr(eval_scorer, "encode_images"):
                 try:
-                    img_vecs = text_enc.encode_images(imgs).float().cpu()
-                    txt_vecs = text_enc.encode(eval_prompts).float().cpu()
+                    img_vecs = eval_scorer.encode_images(imgs).float().cpu()
+                    txt_vecs = eval_scorer.encode(eval_prompts).float().cpu()
                     txt_vecs = txt_vecs / txt_vecs.norm(dim=-1, keepdim=True).clamp_min(1e-12)
                     sims = (img_vecs * txt_vecs).sum(dim=-1).tolist()
                     siglip_sim = float(sum(sims) / max(len(sims), 1))
@@ -366,6 +380,7 @@ def main():
     ap.add_argument("--image-key", default="image")
     ap.add_argument("--text-key", default="caption")
     ap.add_argument("--vae-id", default="madebyollin/sdxl-vae-fp16-fix")
+    ap.add_argument("--text-encoder", default=DEFAULT_TEXT_ENCODER, help="google/flan-t5-large, google/flan-t5-base, or google/siglip2-so400m-patch14-224")
     ap.add_argument("--image-size", type=int, default=256)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=1)
@@ -387,7 +402,8 @@ def main():
     args = ap.parse_args()
     train_image_gen(
         out_dir=args.out, dataset=args.dataset, image_key=args.image_key, text_key=args.text_key,
-        vae_id=args.vae_id, image_size=args.image_size, batch_size=args.batch_size,
+        vae_id=args.vae_id, text_encoder_id=args.text_encoder,
+        image_size=args.image_size, batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         steps=args.steps, max_seconds=args.max_seconds, hidden_size=args.hidden_size,
         depth=args.depth, num_heads=args.num_heads, patch_size=args.patch_size,

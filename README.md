@@ -27,7 +27,7 @@ tests/
 ## Architecture & Defaults
 
 - **VAE:** `madebyollin/sdxl-vae-fp16-fix` (`256×256×3` ↔ `32×32×4` latents)
-- **Text encoder:** `google/siglip2-so400m-patch14-224` per-token L2-normalized hidden states `(B, 64, 1152)` + valid mask for cross-attention; pooled embeddings kept for `siglip_text_sim` eval
+- **Text encoder:** `google/flan-t5-large` bidirectional encoder-only LLM (`T5EncoderModel`, FP32-safe on T4 at `~1.36 GB` VRAM, per-token L2-normalized `(B, 128, 1024)` + valid mask; configurable via `--text-encoder`, with lazy `SigLIP2` kept on rank 0 only for `siglip_text_sim` eval)
 - **Backbone:** DiT **v2** — `12L / 8H / 512D`, `patch_size=2`, **SwiGLU** MLP, **adaLN-Zero gated cross-attention**, 2D RoPE, fused-friendly `RMSNorm` + `QK-Norm` (`arch_version=2`)
 - **Training:** Rectified Flow Matching + logit-normal `t` + resolution `t_shift`, native PyTorch `DDP` (`no_sync` grad accumulation, effective batch `64` = `8 × 2 × 4`), bounded background prefetch thread, aspect-safe random crop + flip augmentation, EMA decay `0.995`, smooth global LR decay with 50-step resume ramp, session-rotated stream seed, best-`siglip_text_sim` tracking
 - **Streaming datasets:**

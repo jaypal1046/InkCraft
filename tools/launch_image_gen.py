@@ -140,7 +140,7 @@ from pathlib import Path
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-q",
-                "diffusers>=0.30", "datasets>=2.19"], check=True)
+                "diffusers>=0.30", "datasets>=2.19", "sentencepiece"], check=True)
 
 out = Path("/kaggle/working/image_gen")
 out.mkdir(parents=True, exist_ok=True)

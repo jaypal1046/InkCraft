@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from image_gen.components import FrozenSiglipText, FrozenVAE, save_image_grid
+from image_gen.components import FrozenVAE, make_text_encoder, save_image_grid
 from image_gen.dit import DiT, DiTConfig, sample_flow
 
 
@@ -45,7 +45,7 @@ def generate_images(
     print(f"Loaded {ckpt_path} (step={step}, {source} weights) on {dev}", flush=True)
 
     vae = vae if vae is not None else FrozenVAE(model_id=vae_id, device=dev)
-    text_enc = text_encoder if text_encoder is not None else FrozenSiglipText(device=dev)
+    text_enc = text_encoder if text_encoder is not None else make_text_encoder(cfg.text_encoder, device=dev)
     if hasattr(text_enc, "encode_tokens"):
         emb, mask = text_enc.encode_tokens(prompts)
         emb = emb.to(dev)

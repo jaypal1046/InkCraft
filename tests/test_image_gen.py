@@ -326,3 +326,47 @@ def test_v2_arch_t_shift_prefetch_and_arch_guard(tmp_path):
     assert (out_dir / "ckpt_best.pt").exists()
     st = torch.load(ckpt_new, map_location="cpu", weights_only=False)
     assert st["step"] == 2 and st["config"]["arch_version"] == 2 and st["best_step"] == 2
+
+
+def test_frozen_t5_text_encoder_and_factory():
+    from image_gen.components import DEFAULT_TEXT_ENCODER, FrozenT5Text, make_text_encoder
+
+    assert DEFAULT_TEXT_ENCODER == "google/flan-t5-large"
+    assert isinstance(make_text_encoder("google/flan-t5-large"), FrozenT5Text)
+    assert isinstance(make_text_encoder("google/siglip2-so400m-patch14-224"), FrozenSiglipText)
+
+    class FakeOut:
+        def __init__(self, hs):
+            self.last_hidden_state = hs
+
+    class FakeT5Model:
+        def __call__(self, input_ids, attention_mask):
+            B, L = input_ids.shape
+            hs = torch.arange(1, B * L * 8 + 1, dtype=torch.float32).view(B, L, 8)
+            hs[0, 0, 0] = float("nan")  # verify nan_to_num safety
+            return FakeOut(hs)
+
+    def fake_tok(texts, padding, truncation, max_length, return_tensors):
+        B = len(texts)
+        ids = torch.zeros(B, 5, dtype=torch.long)
+        attn = torch.zeros(B, 5, dtype=torch.long)
+        for i, txt in enumerate(texts):
+            n = max(1, min(5, len(txt.split())))
+            ids[i, :n] = 1
+            attn[i, :n] = 1
+        return {"input_ids": ids, "attention_mask": attn}
+
+    enc = FrozenT5Text(backend=(fake_tok, FakeT5Model()), device="cpu", max_length=5, max_token_cache=2)
+    seq, mask = enc.encode_tokens(["three red apples on table", "cat"])
+    assert seq.shape == (2, 5, 8) and mask.shape == (2, 5)
+    assert torch.isfinite(seq).all()
+    assert mask[0].tolist() == [True, True, True, True, True]
+    assert mask[1].tolist() == [True, False, False, False, False]
+    assert torch.allclose(seq.norm(dim=-1), torch.ones(2, 5), atol=1e-3)
+
+    pooled = enc.encode(["cat", "three red apples on table"])
+    assert pooled.shape == (2, 8) and torch.allclose(pooled.norm(dim=-1), torch.ones(2), atol=1e-4)
+
+    # LRU bound respected
+    enc.encode_tokens(["blue sky"])
+    assert len(enc._tok_cache) == 2
