@@ -1,21 +1,18 @@
 [project]
 name = "inkcraft"
-version = "0.0.1+1"
-description = "A compact stroke transformer and C++ comic engine: it writes by hand, draws colored art, and composes comics"
+version = "0.1.0"
+description = "Latent DiT + Rectified Flow Matching text-to-image trainer for InkCraft ImageGen"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.9"
-dependencies = ["torch>=2.4", "numpy", "matplotlib", "pyarrow"]
+dependencies = ["torch>=2.4", "numpy", "Pillow>=10.1", "pyarrow"]
 
 [project.optional-dependencies]
-wandb = ["wandb"]
-dev = ["pytest", "Pillow>=10.1", "scipy"]
-words = ["transformers"]
-photo = ["Pillow>=10.1", "scipy", "scikit-image", "anthropic", "sentencepiece"]
-interp = ["umap-learn", "scipy"]
-eval = ["transformers", "Pillow>=10.1"]
+dev = ["pytest"]
+train = ["diffusers>=0.30", "datasets>=2.19", "transformers"]
 
 [tool.setuptools]
-py-modules = ["inkcraft", "graves", "polar", "strokes", "vectors", "utils", "lora", "vision"]
+packages = ["image_gen"]
+py-modules = ["vectors", "strokes"]
 
 [build-system]
 requires = ["setuptools>=61"]
