@@ -12,7 +12,6 @@ train = ["diffusers>=0.30", "datasets>=2.19", "transformers"]
 
 [tool.setuptools]
 packages = ["image_gen"]
-py-modules = ["vectors", "strokes"]
 
 [build-system]
 requires = ["setuptools>=61"]

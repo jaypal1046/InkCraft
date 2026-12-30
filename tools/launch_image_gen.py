@@ -120,7 +120,7 @@ DEFAULT_DATASETS = "jxie/coco_captions,pixparse/cc12m-wds,brivangl/midjourney-v6
 def build_kernel(folder, kernel, title, dataset, smoke, max_seconds=None, timeout=None,
                  dataset_name=DEFAULT_DATASETS, image_size=256):
     buffer = io.BytesIO()
-    files = sorted((ROOT / "image_gen").glob("*.py")) + [ROOT / "vectors.py", ROOT / "strokes.py"]
+    files = sorted((ROOT / "image_gen").glob("*.py"))
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in files:
             archive.write(path, path.relative_to(ROOT).as_posix())

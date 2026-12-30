@@ -53,8 +53,41 @@ class FrozenVAE:
         return [Image.fromarray(arr, mode="RGB") for arr in imgs]
 
 
+SIGLIP_MODEL = "google/siglip2-so400m-patch14-224"
+SIGLIP_TOKENS = 64
+
+
+class _SiglipBackend:
+    """Minimal lazy HuggingFace SigLIP2 wrapper (replaces legacy vectors.Siglip)."""
+
+    def __init__(self, name: str = SIGLIP_MODEL, device=None):
+        from transformers import AutoModel, AutoTokenizer
+
+        self.torch = torch
+        self.dev = device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+        dtype = torch.float32 if str(self.dev) == "cpu" else torch.float16
+        self.model = AutoModel.from_pretrained(name, dtype=dtype).to(self.dev).eval()
+        self.tokenizer = AutoTokenizer.from_pretrained(name)
+
+    def unit(self, out):
+        t = (out if torch.is_tensor(out) else out.pooler_output).float()
+        return (t / t.norm(dim=-1, keepdim=True).clamp_min(1e-12)).cpu().numpy().astype(np.float16)
+
+    def texts(self, texts: list, batch: int = 256):
+        with torch.inference_mode():
+            chunks = []
+            for k in range(0, len(texts), batch):
+                ids = self.tokenizer(
+                    [t.lower() for t in texts[k : k + batch]],
+                    padding="max_length", truncation=True, max_length=SIGLIP_TOKENS,
+                    return_tensors="pt",
+                )["input_ids"].to(self.dev)
+                chunks.append(self.unit(self.model.get_text_features(input_ids=ids)))
+            return np.concatenate(chunks, axis=0)
+
+
 class FrozenSiglipText:
-    """Bounded LRU-cached SigLIP text encoder reusing repo's vectors.Siglip (default dim=1152)."""
+    """Bounded LRU-cached SigLIP2 text/image encoder (default dim=1152)."""
 
     def __init__(self, backend=None, device=None, max_cache: int = 4096, max_token_cache: int = 512):
         self._backend = backend
@@ -67,8 +100,7 @@ class FrozenSiglipText:
 
     def _get(self):
         if self._backend is None:
-            from vectors import Siglip
-            self._backend = Siglip(device=self._device)
+            self._backend = _SiglipBackend(device=self._device)
         return self._backend
 
     @property
