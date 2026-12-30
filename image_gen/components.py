@@ -158,7 +158,12 @@ class FrozenT5Text:
                         return_tensors="pt",
                     )
                     ids = toks["input_ids"].to(self._device)
-                    attn = toks["attention_mask"].to(self._device)
+                    attn = toks.get("attention_mask")
+                    if attn is None:
+                        pad_id = getattr(tok, "pad_token_id", None)
+                        attn = (ids != int(pad_id)).long() if pad_id is not None else torch.ones_like(ids)
+                    else:
+                        attn = attn.to(self._device)
                     mask_np = attn.bool().cpu().numpy()
                     for r in range(mask_np.shape[0]):
                         if not mask_np[r].any():
@@ -413,6 +418,7 @@ def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, i
                  shuffle_buffer: int, seed: int, random_crop: bool = True):
     from datasets import load_dataset
 
+    backoff = 2.0
     while True:
         ds = None
         try:
@@ -424,14 +430,17 @@ def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, i
                 if img is None:
                     continue
                 try:
-                    yield preprocess_pil(img, size=image_size, random_crop=random_crop), cap
+                    out_t = preprocess_pil(img, size=image_size, random_crop=random_crop)
+                    backoff = 2.0
+                    yield out_t, cap
                 except Exception:
                     continue
             seed += 1
         except Exception as exc:
-            print(f"  [warn] stream '{dataset_name}' interrupted ({exc}); retrying...", flush=True)
+            print(f"  [warn] stream '{dataset_name}' interrupted ({exc}); retrying in {backoff:.0f}s...", flush=True)
             seed += 1
-            time.sleep(2.0)
+            time.sleep(backoff)
+            backoff = min(60.0, backoff * 2.0)
             yield None
         finally:
             del ds

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 from dataclasses import asdict
+from datetime import timedelta
 import json
 import math
 import os
@@ -109,7 +110,7 @@ def train_image_gen(
             dev = torch.device("cpu")
             backend = "gloo"
         if not dist.is_initialized():
-            dist.init_process_group(backend=backend)
+            dist.init_process_group(backend=backend, timeout=timedelta(minutes=20))
     else:
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = dev.type == "cuda"
@@ -123,7 +124,9 @@ def train_image_gen(
 
     vae = vae if vae is not None else FrozenVAE(model_id=vae_id, device=dev)
     text_enc = text_encoder if text_encoder is not None else make_text_encoder(text_encoder_id, device=dev)
-    eval_scorer = text_enc if hasattr(text_enc, "encode_images") else (FrozenSiglipText(device=dev) if is_main else None)
+    # Defer SigLIP2 eval scorer loading until first eval so startup can't fail on eval-only download.
+    eval_scorer = text_enc if hasattr(text_enc, "encode_images") else None
+    eval_scorer_failed = False
     text_dim = int(text_enc.dim)
     latent_ch = int(vae.latent_channels)
     latent_size = image_size // 8
@@ -229,7 +232,7 @@ def train_image_gen(
         os.replace(path + ".tmp", path)
 
     def sample_and_save(step_num: int):
-        nonlocal best_siglip_sim, best_step
+        nonlocal best_siglip_sim, best_step, eval_scorer, eval_scorer_failed
         if not is_main:
             return
         backup = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
@@ -249,6 +252,12 @@ def train_image_gen(
             siglip_sim = None
             per_prompt = None
             is_best = False
+            if eval_scorer is None and not eval_scorer_failed:
+                try:
+                    eval_scorer = FrozenSiglipText(device=dev)
+                except Exception as exc:
+                    eval_scorer_failed = True
+                    print(f"  [warn] SigLIP2 eval scorer unavailable ({exc}); continuing without eval score.", flush=True)
             if eval_scorer is not None and hasattr(eval_scorer, "encode_images"):
                 try:
                     img_vecs = eval_scorer.encode_images(imgs).float().cpu()
@@ -294,6 +303,7 @@ def train_image_gen(
         stream = prefetcher if prefetcher is not None else raw_stream
     model.train()
     local_steps = 0
+    bad_streak = 0
     t_log = time.monotonic()
     running = 0.0
     n_run = 0
@@ -311,10 +321,20 @@ def train_image_gen(
             opt.zero_grad(set_to_none=True)
             step_loss = 0.0
             for micro_idx in range(grad_accum):
-                rgb_batch, captions = next(stream)
-                with torch.no_grad():
-                    x0 = vae.encode(rgb_batch).float()
-                    txt_emb, txt_mask = _encode_conditioning(text_enc, captions, dev)
+                # Retry locally if a single image/text encode yields NaN/Inf (keeps DDP ranks aligned).
+                x0 = txt_emb = txt_mask = None
+                for _ in range(4):
+                    rgb_batch, captions = next(stream)
+                    with torch.no_grad():
+                        cand_x0 = vae.encode(rgb_batch).float()
+                        cand_emb, cand_mask = _encode_conditioning(text_enc, captions, dev)
+                    if torch.isfinite(cand_x0).all() and torch.isfinite(cand_emb).all():
+                        x0, txt_emb, txt_mask = cand_x0, cand_emb, cand_mask
+                        break
+                    if is_main:
+                        print("  [warn] non-finite latent/text batch skipped; retrying.", flush=True)
+                if x0 is None:
+                    raise RuntimeError("Encountered 4 consecutive non-finite latent/text batches.")
                 is_sync = micro_idx == grad_accum - 1
                 sync_ctx = nullcontext() if (world_size <= 1 or is_sync) else model.no_sync()
                 with sync_ctx:
@@ -326,7 +346,22 @@ def train_image_gen(
                 step_loss += float(micro_loss.item())
 
             scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0).item())
+            is_bad = not (math.isfinite(step_loss) and math.isfinite(grad_norm))
+            if world_size > 1:
+                flag = torch.tensor([1 if is_bad else 0], device=dev, dtype=torch.int32)
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                is_bad = bool(flag.item())
+            if is_bad:
+                bad_streak += 1
+                if is_main:
+                    print(f"  [warn] non-finite step (loss={step_loss}, gnorm={grad_norm}, streak={bad_streak}); skipping update.", flush=True)
+                scaler.update()
+                opt.zero_grad(set_to_none=True)
+                if bad_streak >= 20:
+                    raise RuntimeError("Aborting after 20 consecutive non-finite optimizer steps.")
+                continue
+            bad_streak = 0
             mult = _lr_mult(global_step, warmup, local_steps=local_steps, resumed=resumed)
             for g in opt.param_groups:
                 g["lr"] = lr * mult

@@ -370,3 +370,40 @@ def test_frozen_t5_text_encoder_and_factory():
     # LRU bound respected
     enc.encode_tokens(["blue sky"])
     assert len(enc._tok_cache) == 2
+
+
+def test_train_skips_nonfinite_latent_batch(tmp_path):
+    calls = {"n": 0}
+
+    class FlakyVAE:
+        latent_channels = 4
+        def encode(self, rgb):
+            calls["n"] += 1
+            z = torch.nn.functional.avg_pool2d(rgb, 8)
+            out = torch.cat([z, z[:, :1]], dim=1)
+            if calls["n"] == 1:
+                out[0, 0, 0, 0] = float("nan")
+            return out
+        def decode(self, lat):
+            return [Image.new("RGB", (64, 64), (10, 20, 30)) for _ in range(lat.size(0))]
+
+    class FakeTxt:
+        dim = 16
+        def encode(self, prompts):
+            return torch.ones(len(prompts), 16)
+        def encode_images(self, images):
+            return torch.ones(len(images), 16) / 4.0
+
+    def fake_stream():
+        while True:
+            yield torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0), ["cat", "dog"]
+
+    ckpt = train_image_gen(
+        out_dir=str(tmp_path / "nan_guard"), image_size=64, batch_size=2, steps=1,
+        hidden_size=64, depth=2, num_heads=4, patch_size=2,
+        sample_every=1, save_every=1, sample_steps=2, print_every=1, prefetch=0,
+        vae=FlakyVAE(), text_encoder=FakeTxt(), batch_iter=fake_stream(), prompts=["cat", "dog"],
+    )
+    assert calls["n"] == 2
+    st = torch.load(ckpt, map_location="cpu", weights_only=False)
+    assert st["step"] == 1 and all(torch.isfinite(v).all() for v in st["model"].values())
