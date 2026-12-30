@@ -4,6 +4,9 @@ from collections import OrderedDict
 import gc
 import io
 import math
+import queue
+import random
+import threading
 import time
 import numpy as np
 from PIL import Image, ImageDraw
@@ -214,14 +217,27 @@ class FrozenSiglipText:
         return torch.from_numpy(np.concatenate(outs, axis=0).astype(np.float32))
 
 
-def preprocess_pil(img: Image.Image, size: int = 256) -> torch.Tensor:
-    """Center-crop & resize PIL image to (3, size, size) float32 tensor in [-1, 1]."""
+def preprocess_pil(img: Image.Image, size: int = 256, random_crop: bool = False, hflip_prob: float = 0.5) -> torch.Tensor:
+    """Crop & resize PIL image to (3, size, size) float32 tensor in [-1, 1].
+
+    When random_crop=True (training), samples a mild scale (0.8-1.0) and position along
+    both axes instead of always cutting at dead center, plus random horizontal flip.
+    """
     img = img.convert("RGB")
     w, h = img.size
-    side = min(w, h)
-    left = (w - side) // 2
-    top = (h - side) // 2
-    img = img.crop((left, top, left + side, top + side)).resize((size, size), Image.BICUBIC)
+    short = min(w, h)
+    if random_crop:
+        side = max(1, int(round(short * random.uniform(0.8, 1.0))))
+        left = random.randint(0, max(0, w - side))
+        top = random.randint(0, max(0, h - side))
+        img = img.crop((left, top, left + side, top + side))
+        if hflip_prob > 0 and random.random() < hflip_prob:
+            img = img.transpose(Image.FLIP_LEFT_RIGHT)
+    else:
+        left = (w - short) // 2
+        top = (h - short) // 2
+        img = img.crop((left, top, left + short, top + short))
+    img = img.resize((size, size), Image.BICUBIC)
     arr = np.asarray(img, dtype=np.float32) / 127.5 - 1.0
     return torch.from_numpy(arr).permute(2, 0, 1)
 
@@ -291,7 +307,8 @@ def _release_stream_memory():
         pass
 
 
-def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, image_size: int, shuffle_buffer: int, seed: int):
+def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, image_size: int,
+                 shuffle_buffer: int, seed: int, random_crop: bool = True):
     from datasets import load_dataset
 
     while True:
@@ -305,7 +322,7 @@ def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, i
                 if img is None:
                     continue
                 try:
-                    yield preprocess_pil(img, size=image_size), cap
+                    yield preprocess_pil(img, size=image_size, random_crop=random_crop), cap
                 except Exception:
                     continue
             seed += 1
@@ -328,11 +345,12 @@ def stream_captioned_batches(
     batch_size: int = 16,
     shuffle_buffer: int = 100,
     seed: int = 0,
+    random_crop: bool = True,
 ):
     """Stream balanced round-robin (RGB tensor [-1,1], caption str) batches across 1+ HuggingFace datasets."""
     names = parse_dataset_list(dataset_name) or list(DEFAULT_DATASETS)
     iters = [
-        _iter_source(name, split, image_key, text_key, image_size, shuffle_buffer, seed + idx * 101)
+        _iter_source(name, split, image_key, text_key, image_size, shuffle_buffer, seed + idx * 101, random_crop=random_crop)
         for idx, name in enumerate(names)
     ]
     imgs, caps = [], []
@@ -348,6 +366,63 @@ def stream_captioned_batches(
         if len(imgs) == batch_size:
             yield torch.stack(imgs, dim=0), caps
             imgs, caps = [], []
+
+
+class PrefetchIterator:
+    """Bounded background-thread prefetcher to overlap streaming decode with GPU steps."""
+
+    def __init__(self, source_iter, maxsize: int = 2):
+        self._source = source_iter
+        self._q = queue.Queue(maxsize=max(1, int(maxsize)))
+        self._stop = threading.Event()
+        self._sentinel = object()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            for item in self._source:
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if self._stop.is_set():
+                    break
+        except BaseException as exc:
+            while not self._stop.is_set():
+                try:
+                    self._q.put(exc, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+        finally:
+            while not self._stop.is_set():
+                try:
+                    self._q.put(self._sentinel, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        item = self._q.get()
+        if item is self._sentinel:
+            raise StopIteration
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self):
+        self._stop.set()
+        try:
+            while True:
+                self._q.get_nowait()
+        except queue.Empty:
+            pass
 
 
 def save_image_grid(images: list, prompts: list, out_path: str, cols: int = 4, pad: int = 8, label_h: int = 22):

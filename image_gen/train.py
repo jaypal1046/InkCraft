@@ -1,6 +1,7 @@
 """DDP-ready Rectified Flow Matching trainer for InkCraft ImageGen (VAE + SigLIP + DiT)."""
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
 import math
@@ -9,12 +10,20 @@ import sys
 import time
 import torch
 import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from image_gen.components import DEFAULT_DATASETS, FrozenSiglipText, FrozenVAE, save_image_grid, stream_captioned_batches
+from image_gen.components import (
+    DEFAULT_DATASETS,
+    FrozenSiglipText,
+    FrozenVAE,
+    PrefetchIterator,
+    save_image_grid,
+    stream_captioned_batches,
+)
 from image_gen.dit import DiT, DiTConfig, flow_matching_loss, sample_flow
 
 DEFAULT_PROMPTS = [
@@ -27,20 +36,6 @@ DEFAULT_PROMPTS = [
     "an owl perched on a tree branch at night",
     "a futuristic robot walking in a city street",
 ]
-
-
-def _ddp_avg_grads(params, world_size: int):
-    if world_size <= 1 or not params:
-        return
-    with torch.no_grad():
-        for p in params:
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-        flat = torch.cat([p.grad.detach().reshape(-1) for p in params])
-        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
-        flat.div_(world_size)
-        for p, avg in zip(params, flat.split([p.numel() for p in params])):
-            p.grad.copy_(avg.view_as(p))
 
 
 def _lr_mult(step: int, warmup: int, local_steps: int = 0, resumed: bool = False,
@@ -82,8 +77,11 @@ def train_image_gen(
     sample_every: int = 250,
     sample_steps: int = 24,
     guidance: float = 4.5,
+    t_shift: float = 1.0,
     save_every: int = 250,
+    save_best: bool = False,
     print_every: int = 20,
+    prefetch: int = 2,
     resume_path: str = None,
     seed: int = 0,
     vae=None,
@@ -128,6 +126,15 @@ def train_image_gen(
     eval_prompts = list(prompts or DEFAULT_PROMPTS)
 
     saved = torch.load(resume_path, map_location="cpu", weights_only=False) if (resume_path and os.path.isfile(resume_path)) else {}
+    target_arch = DiTConfig().arch_version
+    if saved and int(saved.get("config", {}).get("arch_version", 1)) != target_arch:
+        if is_main:
+            old_ver = int(saved.get("config", {}).get("arch_version", 1))
+            print(f"[upgrade] Incompatible checkpoint arch_version={old_ver} (need {target_arch}); starting fresh V{target_arch} run.", flush=True)
+            if os.path.isfile(metrics_path):
+                archive_path = os.path.join(out_dir, f"metrics_v{old_ver}_archive.jsonl")
+                os.replace(metrics_path, archive_path)
+        saved = {}
     cfg = DiTConfig(**saved["config"]) if "config" in saved else DiTConfig(
         in_channels=latent_ch,
         patch_size=patch_size,
@@ -137,13 +144,14 @@ def train_image_gen(
         text_dim=text_dim,
     )
     torch.manual_seed(seed + rank)
-    model = DiT(cfg).to(dev)
+    raw_model = DiT(cfg).to(dev)
     if "model" in saved:
-        model.load_state_dict(saved["model"])
+        raw_model.load_state_dict(saved["model"])
     if world_size > 1:
-        with torch.no_grad():
-            for t in list(model.parameters()) + list(model.buffers()):
-                dist.broadcast(t.data, src=0)
+        ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if dev.type == "cuda" else {}
+        model = DDP(raw_model, **ddp_kwargs)
+    else:
+        model = raw_model
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.99), weight_decay=0.01)
     if "optimizer" in saved:
@@ -155,22 +163,24 @@ def train_image_gen(
     global_step = int(saved.get("step", 0))
     resumed = global_step > 0
     ema_updates = int(saved.get("ema_updates", 0))
+    best_siglip_sim = float(saved.get("best_siglip_sim", float("-inf")))
+    best_step = int(saved.get("best_step", 0))
     grad_accum = max(1, int(grad_accum))
     if "ema_model" in saved:
         ema_state = {k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone()
                      for k, v in saved["ema_model"].items()}
     else:
         ema_state = {k: v.detach().float().cpu().clone() if v.is_floating_point() else v.detach().cpu().clone()
-                     for k, v in model.state_dict().items()}
+                     for k, v in raw_model.state_dict().items()}
     del saved
 
     if is_main:
-        n_params = sum(p.numel() for p in model.parameters())
+        n_params = sum(p.numel() for p in raw_model.parameters())
         eff_batch = batch_size * world_size * grad_accum
         print(
-            f"ImageGen DiT ({cfg.depth}L-{cfg.num_heads}H-{cfg.hidden_size}D) | params={n_params:,} | "
+            f"ImageGen DiT v{cfg.arch_version} ({cfg.depth}L-{cfg.num_heads}H-{cfg.hidden_size}D) | params={n_params:,} | "
             f"device={dev} | world_size={world_size} | eff_batch={eff_batch} (bs={batch_size}x{world_size}x{grad_accum}) | "
-            f"img={image_size}px -> latent={latent_ch}x{latent_size}x{latent_size}",
+            f"t_shift={t_shift} | img={image_size}px -> latent={latent_ch}x{latent_size}x{latent_size}",
             flush=True,
         )
 
@@ -179,46 +189,52 @@ def train_image_gen(
         ema_updates += 1
         d = min(ema_decay ** ema_every, (1.0 + ema_updates) / (10.0 + ema_updates))
         with torch.no_grad():
-            for k, v in model.state_dict().items():
+            for k, v in raw_model.state_dict().items():
                 if ema_state[k].is_floating_point():
                     ema_state[k].mul_(d).add_(v.detach().float().cpu(), alpha=1.0 - d)
                 else:
                     ema_state[k] = v.detach().cpu().clone()
 
-    def save_ckpt():
-        if not is_main:
-            return
-        state = {
+    def _build_ckpt_state():
+        return {
             "config": asdict(cfg),
-            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "model": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
             "ema_model": ema_state,
             "ema_updates": ema_updates,
             "optimizer": opt.state_dict(),
             "scaler": scaler.state_dict(),
             "step": global_step,
+            "best_siglip_sim": best_siglip_sim,
+            "best_step": best_step,
         }
-        torch.save(state, latest_pt + ".tmp")
-        os.replace(latest_pt + ".tmp", latest_pt)
 
-    def sample_and_save(step_num: int):
+    def save_ckpt(path: str = latest_pt):
         if not is_main:
             return
-        backup = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        torch.save(_build_ckpt_state(), path + ".tmp")
+        os.replace(path + ".tmp", path)
+
+    def sample_and_save(step_num: int):
+        nonlocal best_siglip_sim, best_step
+        if not is_main:
+            return
+        backup = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
         if ema_updates > 0:
-            model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
+            raw_model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
         try:
             eval_emb, eval_mask = _encode_conditioning(text_enc, eval_prompts, dev)
             gen = torch.Generator(device=dev).manual_seed(42)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 lat = sample_flow(
-                    model, (len(eval_prompts), latent_ch, latent_size, latent_size),
+                    raw_model, (len(eval_prompts), latent_ch, latent_size, latent_size),
                     eval_emb, steps=sample_steps, guidance=guidance,
-                    text_mask=eval_mask, generator=gen,
+                    text_mask=eval_mask, t_shift=t_shift, generator=gen,
                 )
             imgs = vae.decode(lat)
             save_image_grid(imgs, eval_prompts, os.path.join(out_dir, "samples.png"), cols=4)
             siglip_sim = None
             per_prompt = None
+            is_best = False
             if hasattr(text_enc, "encode_images"):
                 try:
                     img_vecs = text_enc.encode_images(imgs).float().cpu()
@@ -227,25 +243,41 @@ def train_image_gen(
                     sims = (img_vecs * txt_vecs).sum(dim=-1).tolist()
                     siglip_sim = float(sum(sims) / max(len(sims), 1))
                     per_prompt = {p: round(float(s), 4) for p, s in zip(eval_prompts, sims)}
+                    if siglip_sim > best_siglip_sim:
+                        best_siglip_sim = siglip_sim
+                        best_step = step_num
+                        is_best = True
                 except Exception as exc:
                     print(f"  [warn] SigLIP image-text eval skipped: {exc}", flush=True)
             row = {"ts": round(time.time(), 1), "kind": "eval", "step": step_num}
             if siglip_sim is not None:
                 row["siglip_text_sim"] = round(siglip_sim, 5)
+                row["is_best"] = is_best
+                row["best_siglip_sim"] = round(best_siglip_sim, 5)
+                row["best_step"] = best_step
                 row["per_prompt"] = per_prompt
-                print(f"  eval step {step_num} | siglip_text_sim={siglip_sim:.4f}", flush=True)
+                tag = " *BEST*" if is_best else ""
+                print(f"  eval step {step_num} | siglip_text_sim={siglip_sim:.4f}{tag}", flush=True)
             with open(metrics_path, "a", encoding="utf-8") as mf:
                 mf.write(json.dumps(row) + "\n")
+            if is_best and save_best:
+                save_ckpt(os.path.join(out_dir, "ckpt_best.pt"))
         finally:
-            model.load_state_dict(backup)
+            raw_model.load_state_dict(backup)
             del backup
-        model.train()
+        raw_model.train()
 
     stream_seed = int(seed) + rank + global_step
-    stream = batch_iter if batch_iter is not None else stream_captioned_batches(
-        dataset_name=dataset, image_key=image_key, text_key=text_key,
-        image_size=image_size, batch_size=batch_size, seed=stream_seed,
-    )
+    if batch_iter is not None:
+        stream = batch_iter
+        prefetcher = None
+    else:
+        raw_stream = stream_captioned_batches(
+            dataset_name=dataset, image_key=image_key, text_key=text_key,
+            image_size=image_size, batch_size=batch_size, seed=stream_seed, random_crop=True,
+        )
+        prefetcher = PrefetchIterator(raw_stream, maxsize=prefetch) if prefetch > 0 else None
+        stream = prefetcher if prefetcher is not None else raw_stream
     model.train()
     local_steps = 0
     t_log = time.monotonic()
@@ -264,20 +296,23 @@ def train_image_gen(
 
             opt.zero_grad(set_to_none=True)
             step_loss = 0.0
-            for _ in range(grad_accum):
+            for micro_idx in range(grad_accum):
                 rgb_batch, captions = next(stream)
                 with torch.no_grad():
                     x0 = vae.encode(rgb_batch).float()
                     txt_emb, txt_mask = _encode_conditioning(text_enc, captions, dev)
-                with torch.amp.autocast("cuda", enabled=use_amp):
-                    micro_loss = flow_matching_loss(model, x0, txt_emb, text_mask=txt_mask) / float(grad_accum)
-                scaler.scale(micro_loss).backward()
+                is_sync = micro_idx == grad_accum - 1
+                sync_ctx = nullcontext() if (world_size <= 1 or is_sync) else model.no_sync()
+                with sync_ctx:
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        micro_loss = flow_matching_loss(
+                            model, x0, txt_emb, text_mask=txt_mask, t_shift=t_shift
+                        ) / float(grad_accum)
+                    scaler.scale(micro_loss).backward()
                 step_loss += float(micro_loss.item())
 
-            params = list(model.parameters())
-            _ddp_avg_grads(params, world_size)
             scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
             mult = _lr_mult(global_step, warmup, local_steps=local_steps, resumed=resumed)
             for g in opt.param_groups:
                 g["lr"] = lr * mult
@@ -313,6 +348,8 @@ def train_image_gen(
         save_ckpt()
         sample_and_save(global_step)
     finally:
+        if prefetcher is not None:
+            prefetcher.close()
         if world_size > 1 and dist.is_initialized():
             dist.destroy_process_group()
         if dev.type == "cuda":
@@ -341,6 +378,9 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--sample-every", type=int, default=250)
     ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--save-best", action="store_true")
+    ap.add_argument("--t-shift", type=float, default=1.0)
+    ap.add_argument("--prefetch", type=int, default=2)
     ap.add_argument("--print-every", type=int, default=20)
     ap.add_argument("--resume", default=None)
     ap.add_argument("--seed", type=int, default=0)
@@ -352,6 +392,7 @@ def main():
         steps=args.steps, max_seconds=args.max_seconds, hidden_size=args.hidden_size,
         depth=args.depth, num_heads=args.num_heads, patch_size=args.patch_size,
         lr=args.lr, sample_every=args.sample_every, save_every=args.save_every,
+        save_best=args.save_best, t_shift=args.t_shift, prefetch=args.prefetch,
         print_every=args.print_every, resume_path=args.resume, seed=args.seed,
     )
 

@@ -50,17 +50,16 @@ def test_flow_matching_loss_and_sampler():
     txt = torch.randn(2, 16)
 
     opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    # Step 1 updates zero-initialized final_proj (adaLN-Zero); step 2 flows grads to all layers.
-    loss1 = flow_matching_loss(model, x0, txt, label_drop=0.5)
-    assert torch.isfinite(loss1) and loss1.item() > 0
-    loss1.backward()
-    assert model.final_proj.weight.grad is not None and model.final_proj.weight.grad.abs().sum() > 0
-    opt.step()
-    opt.zero_grad()
-
-    loss = flow_matching_loss(model, x0, txt, label_drop=0.5)
-    assert torch.isfinite(loss) and loss.item() > 0
-    loss.backward()
+    # With adaLN-Zero on all 3 block branches + final_ada, step 1 updates final_proj;
+    # step 2 updates final_ada + x_embed; step 3 flows grads through text_proj + cross_attn.
+    for step_i in range(3):
+        opt.zero_grad()
+        loss = flow_matching_loss(model, x0, txt, label_drop=0.0 if step_i == 2 else 0.5)
+        assert torch.isfinite(loss) and loss.item() > 0
+        loss.backward()
+        if step_i == 0:
+            assert model.final_proj.weight.grad is not None and model.final_proj.weight.grad.abs().sum() > 0
+        opt.step()
     assert model.x_embed.weight.grad is not None and model.x_embed.weight.grad.abs().sum() > 0
     assert model.text_proj.weight.grad is not None and model.text_proj.weight.grad.abs().sum() > 0
     assert model.final_proj.weight.grad is not None
@@ -262,3 +261,68 @@ def test_sample_cli_helper_generates_png(tmp_path):
     res = generate_images(str(ckpt), ["cat", "dog"], out_path=str(out_png), image_size=64, steps=2,
                           guidance=2.0, vae=FakeVAE(), text_encoder=FakeTxt())
     assert res == str(out_png) and out_png.exists()
+
+
+def test_v2_arch_t_shift_prefetch_and_arch_guard(tmp_path):
+    from image_gen.components import PrefetchIterator
+    from image_gen.dit import _shift_timestep
+
+    # Resolution-aware flow shift: shift=1 is identity, shift=3 moves t=0.5 -> 0.75
+    t = torch.tensor([0.0, 0.5, 1.0])
+    assert torch.allclose(_shift_timestep(t, 1.0), t)
+    assert torch.allclose(_shift_timestep(t, 3.0), torch.tensor([0.0, 0.75, 1.0]))
+
+    # V2 block has SwiGLU + 9-way adaLN modulation (self-attn, cross-attn, MLP)
+    cfg = DiTConfig()
+    assert cfg.arch_version == 2
+    model_v2 = DiT(cfg)
+    n_params = sum(p.numel() for p in model_v2.parameters())
+    assert 65_000_000 < n_params < 90_000_000
+    assert model_v2.blocks[0].ada_ln[-1].out_features == 9 * cfg.hidden_size
+
+    # PrefetchIterator preserves order and closes cleanly
+    pf = PrefetchIterator(iter([1, 2, 3, 4]), maxsize=2)
+    assert list(pf) == [1, 2, 3, 4]
+    pf.close()
+
+    # Random crop & flip augmentation stays in [-1, 1] with exact shape
+    raw = Image.new("RGB", (120, 80), (10, 200, 100))
+    t_aug = preprocess_pil(raw, size=64, random_crop=True, hflip_prob=0.5)
+    assert t_aug.shape == (3, 64, 64) and t_aug.min() >= -1.0 and t_aug.max() <= 1.0
+
+    # Incompatible arch_version=1 checkpoint is safely ignored & old metrics archived
+    out_dir = tmp_path / "upgrade_test"
+    out_dir.mkdir()
+    (out_dir / "metrics.jsonl").write_text('{"step": 100, "flow_loss": 0.9}\n', encoding="utf-8")
+    old_ckpt = out_dir / "ckpt_latest.pt"
+    torch.save({"config": {"in_channels": 4, "patch_size": 2, "hidden_size": 64, "depth": 2, "num_heads": 4, "text_dim": 16}, "step": 100}, old_ckpt)
+
+    class FakeVAE:
+        latent_channels = 4
+        def encode(self, rgb):
+            z = torch.nn.functional.avg_pool2d(rgb, 8)
+            return torch.cat([z, z[:, :1]], dim=1)
+        def decode(self, lat):
+            return [Image.new("RGB", (64, 64), (50, 100, 150)) for _ in range(lat.size(0))]
+
+    class FakeTxt:
+        dim = 16
+        def encode(self, prompts):
+            return torch.ones(len(prompts), 16)
+        def encode_images(self, images):
+            return torch.ones(len(images), 16) / 4.0
+
+    def fake_stream():
+        while True:
+            yield torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0), ["cat", "dog"]
+
+    ckpt_new = train_image_gen(
+        out_dir=str(out_dir), image_size=64, batch_size=2, steps=2,
+        hidden_size=64, depth=2, num_heads=4, patch_size=2,
+        sample_every=2, save_every=2, save_best=True, sample_steps=2, print_every=1, prefetch=0,
+        vae=FakeVAE(), text_encoder=FakeTxt(), batch_iter=fake_stream(), prompts=["cat", "dog"],
+    )
+    assert (out_dir / "metrics_v1_archive.jsonl").exists()
+    assert (out_dir / "ckpt_best.pt").exists()
+    st = torch.load(ckpt_new, map_location="cpu", weights_only=False)
+    assert st["step"] == 2 and st["config"]["arch_version"] == 2 and st["best_step"] == 2

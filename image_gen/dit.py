@@ -15,13 +15,49 @@ import torch.nn.functional as F
 class DiTConfig:
     in_channels: int = 4          # Frozen VAE latent channels (4 for SD/SDXL VAE, 16 for Flux VAE)
     patch_size: int = 2           # Latent patch size (32x32 latent / 2 = 16x16 = 256 tokens)
-    hidden_size: int = 512        # Model width (512D/12L ≈ 52M params; scale to 768/1152+ later)
+    hidden_size: int = 512        # Model width (512D/12L ≈ 81M params w/ SwiGLU + gated cross-attn)
     depth: int = 12               # Number of DiT blocks
     num_heads: int = 8            # Attention heads (must divide hidden_size, head_dim divisible by 4)
-    mlp_ratio: float = 4.0        # SwiGLU/GELU MLP expansion
+    mlp_ratio: float = 4.0        # SwiGLU hidden ratio (effective width = 2/3 * mlp_ratio * hidden_size)
     text_dim: int = 1152          # Pretrained text embedding width (SigLIP2-SO400M = 1152)
     dropout: float = 0.0
     cfg_drop_prob: float = 0.1    # Probability of dropping text conditioning during training
+    arch_version: int = 2         # 1 = GELU + ungated cross-attn, 2 = SwiGLU + adaLN-gated cross-attn
+
+
+class _RMSNorm(nn.Module):
+    """Fused-friendly RMSNorm that matches input dtype under FP16/BF16 autocast."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, (x.size(-1),), self.weight.to(x.dtype), self.eps)
+
+
+class SwiGLU(nn.Module):
+    """SwiGLU FFN matching Flux / SD3 / LLaMA."""
+
+    def __init__(self, dim: int, mlp_ratio: float = 4.0, dropout: float = 0.0):
+        super().__init__()
+        raw = int(dim * mlp_ratio * 2.0 / 3.0)
+        hidden = max(64, ((raw + 63) // 64) * 64)
+        self.w12 = nn.Linear(dim, hidden * 2, bias=False)
+        self.w3 = nn.Linear(hidden, dim, bias=False)
+        self.drop = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.w12(x).chunk(2, dim=-1)
+        return self.w3(self.drop(F.silu(a) * b))
+
+
+def _shift_timestep(t: torch.Tensor, shift: float = 1.0) -> torch.Tensor:
+    """Resolution-aware Rectified Flow timestep shift (SD3 / Flux). shift=1.0 is identity."""
+    if shift == 1.0:
+        return t
+    return (shift * t) / (1.0 + (shift - 1.0) * t)
 
 
 def _rms_norm(x: torch.Tensor) -> torch.Tensor:
@@ -93,8 +129,8 @@ class SelfAttention(nn.Module):
         self.head_dim = dim // num_heads
         self.qkv = nn.Linear(dim, dim * 3, bias=False)
         self.proj = nn.Linear(dim, dim, bias=False)
-        self.q_norm = nn.RMSNorm(self.head_dim)
-        self.k_norm = nn.RMSNorm(self.head_dim)
+        self.q_norm = _RMSNorm(self.head_dim)
+        self.k_norm = _RMSNorm(self.head_dim)
         self.dropout = float(dropout)
 
     def forward(self, x: torch.Tensor, rope=None) -> torch.Tensor:
@@ -118,8 +154,8 @@ class CrossAttention(nn.Module):
         self.q = nn.Linear(dim, dim, bias=False)
         self.kv = nn.Linear(dim, dim * 2, bias=False)
         self.proj = nn.Linear(dim, dim, bias=False)
-        self.q_norm = nn.RMSNorm(self.head_dim)
-        self.k_norm = nn.RMSNorm(self.head_dim)
+        self.q_norm = _RMSNorm(self.head_dim)
+        self.k_norm = _RMSNorm(self.head_dim)
         self.dropout = float(dropout)
 
     def forward(self, x: torch.Tensor, ctx: torch.Tensor, ctx_mask: torch.Tensor = None) -> torch.Tensor:
@@ -139,28 +175,22 @@ class CrossAttention(nn.Module):
 
 
 class DiTBlock(nn.Module):
-    """adaLN-Zero DiT block: self-attn (2D RoPE) -> text cross-attn -> GELU MLP."""
+    """adaLN-Zero DiT block: self-attn (2D RoPE) -> gated text cross-attn -> SwiGLU MLP."""
 
     def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0, dropout: float = 0.0):
         super().__init__()
         self.attn = SelfAttention(dim, num_heads, dropout=dropout)
         self.cross_attn = CrossAttention(dim, num_heads, dropout=dropout)
-        mlp_dim = int(dim * mlp_ratio)
-        self.mlp = nn.Sequential(
-            nn.Linear(dim, mlp_dim, bias=False),
-            nn.GELU(approximate="tanh"),
-            nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
-            nn.Linear(mlp_dim, dim, bias=False),
-        )
-        # 6 modulation vectors for self-attn (shift, scale, gate) + MLP (shift, scale, gate)
-        self.ada_ln = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
+        self.mlp = SwiGLU(dim, mlp_ratio=mlp_ratio, dropout=dropout)
+        # 9 modulation vectors: self-attn (3), cross-attn (3), MLP (3)
+        self.ada_ln = nn.Sequential(nn.SiLU(), nn.Linear(dim, 9 * dim))
         nn.init.zeros_(self.ada_ln[-1].weight)
         nn.init.zeros_(self.ada_ln[-1].bias)
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor, ctx: torch.Tensor, rope, ctx_mask=None) -> torch.Tensor:
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.ada_ln(cond).chunk(6, dim=-1)
+        shift_msa, scale_msa, gate_msa, shift_ca, scale_ca, gate_ca, shift_mlp, scale_mlp, gate_mlp = self.ada_ln(cond).chunk(9, dim=-1)
         x = x + gate_msa.unsqueeze(1) * self.attn(_modulate(_rms_norm(x), shift_msa, scale_msa), rope=rope)
-        x = x + self.cross_attn(_rms_norm(x), ctx, ctx_mask=ctx_mask)
+        x = x + gate_ca.unsqueeze(1) * self.cross_attn(_modulate(_rms_norm(x), shift_ca, scale_ca), ctx, ctx_mask=ctx_mask)
         x = x + gate_mlp.unsqueeze(1) * self.mlp(_modulate(_rms_norm(x), shift_mlp, scale_mlp))
         return x
 
@@ -252,11 +282,14 @@ def flow_matching_loss(
     text_mask: torch.Tensor = None,
     label_drop: float = None,
     logit_normal_std: float = 1.0,
+    t_shift: float = 1.0,
 ) -> torch.Tensor:
     """Rectified Flow Matching MSE loss with logit-normal timestep sampling (SD3 / Flux)."""
     B = x0.size(0)
-    drop_p = model.cfg.cfg_drop_prob if label_drop is None else float(label_drop)
+    raw_model = model.module if hasattr(model, "module") else model
+    drop_p = raw_model.cfg.cfg_drop_prob if label_drop is None else float(label_drop)
     t = torch.sigmoid(torch.randn(B, device=x0.device, dtype=torch.float32) * logit_normal_std)
+    t = _shift_timestep(t, shift=float(t_shift))
     noise = torch.randn_like(x0)
     t_b = t.view(B, 1, 1, 1).to(x0.dtype)
     x_t = (1.0 - t_b) * x0 + t_b * noise
@@ -275,6 +308,7 @@ def sample_flow(
     guidance: float = 4.5,
     text_mask: torch.Tensor = None,
     method: str = "heun",
+    t_shift: float = 1.0,
     generator: torch.Generator = None,
 ) -> torch.Tensor:
     """Integrate Rectified Flow ODE from t=1 (noise) to t=0 (clean latent) with CFG."""
@@ -287,7 +321,7 @@ def sample_flow(
     text_emb = text_emb.to(device=device, dtype=dtype)
     if text_mask is not None:
         text_mask = text_mask.to(device=device)
-    ts = torch.linspace(1.0, 0.0, int(steps) + 1, device=device, dtype=torch.float32)
+    ts = _shift_timestep(torch.linspace(1.0, 0.0, int(steps) + 1, device=device, dtype=torch.float32), shift=float(t_shift))
     drop_all = torch.ones(B, device=device, dtype=torch.bool)
     keep_all = torch.zeros(B, device=device, dtype=torch.bool)
 
