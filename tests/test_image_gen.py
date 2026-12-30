@@ -218,10 +218,28 @@ def test_lr_schedule_has_no_session_sawtooth():
 
 
 def test_default_multi_source_dataset_parsing():
-    assert len(DEFAULT_DATASETS) == 2
+    from image_gen.components import _extract_sample
+    import io
+
+    assert len(DEFAULT_DATASETS) == 4
     assert "reach-vb/pokemon-blip-captions" not in DEFAULT_DATASETS
+    assert "pixparse/cc12m-wds" in DEFAULT_DATASETS
+    assert "OpenDatasets/dalle-3-dataset" in DEFAULT_DATASETS
     assert parse_dataset_list(",".join(DEFAULT_DATASETS)) == list(DEFAULT_DATASETS)
     assert parse_dataset_list("  a/one , b/two , ") == ["a/one", "b/two"]
+
+    # WebDataset row with JPEG bytes + txt caption
+    im = Image.new("RGB", (96, 96), (40, 120, 200))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG")
+    out_im, out_cap = _extract_sample({"jpg": buf.getvalue(), "txt": "Red Square at dusk in Moscow."}, "image", "caption")
+    assert out_im is not None and out_cap == "Red Square at dusk in Moscow."
+
+    # WebDataset fallback to json["caption"] and filename rejection
+    out_im2, out_cap2 = _extract_sample({"jpg": im, "json": {"caption": "Photography lenses on a wooden table."}}, "image", "caption")
+    assert out_im2 is not None and "Photography lenses" in out_cap2
+    bad_im, bad_cap = _extract_sample({"image": im, "prompt": "TowerBridge.jpg"}, "image", "caption")
+    assert bad_im is None and bad_cap is None
 
 
 def test_sample_cli_helper_generates_png(tmp_path):

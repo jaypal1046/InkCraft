@@ -114,7 +114,7 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists, allow_rescue=False
     raise RuntimeError("Checkpoint dataset did not expose the uploaded run marker in time")
 
 
-DEFAULT_DATASETS = "jxie/coco_captions,brivangl/midjourney-v6-llava"
+DEFAULT_DATASETS = "jxie/coco_captions,pixparse/cc12m-wds,brivangl/midjourney-v6-llava,OpenDatasets/dalle-3-dataset"
 
 
 def build_kernel(folder, kernel, title, dataset, smoke, max_seconds=None, timeout=None,

@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 import gc
+import io
 import math
 import time
 import numpy as np
@@ -195,7 +196,9 @@ def preprocess_pil(img: Image.Image, size: int = 256) -> torch.Tensor:
 
 DEFAULT_DATASETS = (
     "jxie/coco_captions",
+    "pixparse/cc12m-wds",
     "brivangl/midjourney-v6-llava",
+    "OpenDatasets/dalle-3-dataset",
 )
 
 
@@ -203,6 +206,48 @@ def parse_dataset_list(dataset_spec) -> list:
     if isinstance(dataset_spec, (list, tuple)):
         return [str(s).strip() for s in dataset_spec if str(s).strip()]
     return [s.strip() for s in str(dataset_spec).split(",") if s.strip()]
+
+
+def _extract_sample(row: dict, image_key: str, text_key: str):
+    """Extract (PIL.Image, caption str) from Parquet or WebDataset rows."""
+    img = row.get(image_key)
+    if img is None:
+        for alt in ("image", "jpg", "jpeg", "png", "webp"):
+            if row.get(alt) is not None:
+                img = row[alt]
+                break
+    if isinstance(img, (bytes, bytearray)):
+        try:
+            img = Image.open(io.BytesIO(img))
+            img.load()
+        except Exception:
+            return None, None
+    elif isinstance(img, dict) and img.get("bytes"):
+        try:
+            img = Image.open(io.BytesIO(img["bytes"]))
+            img.load()
+        except Exception:
+            return None, None
+
+    cap = row.get(text_key)
+    if not cap:
+        for alt in ("caption", "txt", "prompt", "synthetic_caption", "llava", "captions"):
+            if row.get(alt):
+                cap = row[alt]
+                break
+    if not cap and isinstance(row.get("json"), dict):
+        cap = row["json"].get("caption") or row["json"].get("text")
+    if isinstance(cap, list):
+        cap = cap[0] if cap else ""
+    if img is None or not cap or not isinstance(img, Image.Image) or min(img.size) < 64:
+        return None, None
+    text = str(cap).strip()
+    if len(text) < 8:
+        return None, None
+    lower = text.lower()
+    if len(text.split()) < 3 and any(lower.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return None, None
+    return img, text
 
 
 def _release_stream_memory():
@@ -224,19 +269,11 @@ def _iter_source(dataset_name: str, split: str, image_key: str, text_key: str, i
             if shuffle_buffer > 0:
                 ds = ds.shuffle(seed=seed, buffer_size=shuffle_buffer)
             for row in ds:
-                img = row.get(image_key)
-                cap = row.get(text_key)
-                if not cap:
-                    for alt in ("caption", "text", "prompt", "llava", "captions"):
-                        if row.get(alt):
-                            cap = row[alt]
-                            break
-                if isinstance(cap, list):
-                    cap = cap[0] if cap else ""
-                if img is None or not cap or not isinstance(img, Image.Image) or min(img.size) < 64:
+                img, cap = _extract_sample(row, image_key, text_key)
+                if img is None:
                     continue
                 try:
-                    yield preprocess_pil(img, size=image_size), str(cap).strip()
+                    yield preprocess_pil(img, size=image_size), cap
                 except Exception:
                     continue
             seed += 1
