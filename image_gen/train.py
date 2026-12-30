@@ -43,17 +43,21 @@ def _ddp_avg_grads(params, world_size: int):
             p.grad.copy_(avg.view_as(p))
 
 
-def _lr_mult(step: int, warmup: int, elapsed_s: float, max_seconds: int = None,
-             half_life_steps: int = 200_000, floor_mult: float = 0.2):
+def _lr_mult(step: int, warmup: int, local_steps: int = 0, resumed: bool = False,
+             half_life_steps: int = 200_000, floor_mult: float = 0.2, resume_warmup: int = 50):
     warm = min(1.0, (step + 1) / max(1, warmup))
+    if resumed and resume_warmup > 0 and local_steps < resume_warmup:
+        # Gentle ramp on resume so AdamW moments re-align without shocking weights.
+        warm *= 0.1 + 0.9 * ((local_steps + 1) / float(resume_warmup))
     g_decay = max(floor_mult, 0.5 ** (max(0, step) / float(half_life_steps))) if half_life_steps else 1.0
-    if not max_seconds or max_seconds <= 0:
-        return warm * g_decay
-    frac = max(0.0, min(1.0, elapsed_s / max_seconds))
-    if frac <= 0.75:
-        return warm * g_decay
-    p = (frac - 0.75) / 0.25
-    return warm * g_decay * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * p)))
+    return warm * g_decay
+
+
+def _encode_conditioning(text_enc, prompts: list, dev: torch.device):
+    if hasattr(text_enc, "encode_tokens"):
+        emb, mask = text_enc.encode_tokens(prompts)
+        return emb.to(dev, dtype=torch.float32), mask.to(dev, dtype=torch.bool)
+    return text_enc.encode(prompts).to(dev, dtype=torch.float32), None
 
 
 def train_image_gen(
@@ -64,6 +68,7 @@ def train_image_gen(
     vae_id: str = "madebyollin/sdxl-vae-fp16-fix",
     image_size: int = 256,
     batch_size: int = 8,
+    grad_accum: int = 1,
     steps: int = 1000,
     max_seconds: int = None,
     hidden_size: int = 512,
@@ -148,7 +153,9 @@ def train_image_gen(
         scaler.load_state_dict(saved["scaler"])
 
     global_step = int(saved.get("step", 0))
+    resumed = global_step > 0
     ema_updates = int(saved.get("ema_updates", 0))
+    grad_accum = max(1, int(grad_accum))
     if "ema_model" in saved:
         ema_state = {k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone()
                      for k, v in saved["ema_model"].items()}
@@ -159,9 +166,11 @@ def train_image_gen(
 
     if is_main:
         n_params = sum(p.numel() for p in model.parameters())
+        eff_batch = batch_size * world_size * grad_accum
         print(
             f"ImageGen DiT ({cfg.depth}L-{cfg.num_heads}H-{cfg.hidden_size}D) | params={n_params:,} | "
-            f"device={dev} | world_size={world_size} | img={image_size}px -> latent={latent_ch}x{latent_size}x{latent_size}",
+            f"device={dev} | world_size={world_size} | eff_batch={eff_batch} (bs={batch_size}x{world_size}x{grad_accum}) | "
+            f"img={image_size}px -> latent={latent_ch}x{latent_size}x{latent_size}",
             flush=True,
         )
 
@@ -198,12 +207,13 @@ def train_image_gen(
         if ema_updates > 0:
             model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
         try:
-            emb = text_enc.encode(eval_prompts).to(dev)
+            eval_emb, eval_mask = _encode_conditioning(text_enc, eval_prompts, dev)
             gen = torch.Generator(device=dev).manual_seed(42)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 lat = sample_flow(
                     model, (len(eval_prompts), latent_ch, latent_size, latent_size),
-                    emb, steps=sample_steps, guidance=guidance, generator=gen,
+                    eval_emb, steps=sample_steps, guidance=guidance,
+                    text_mask=eval_mask, generator=gen,
                 )
             imgs = vae.decode(lat)
             save_image_grid(imgs, eval_prompts, os.path.join(out_dir, "samples.png"), cols=4)
@@ -212,7 +222,7 @@ def train_image_gen(
             if hasattr(text_enc, "encode_images"):
                 try:
                     img_vecs = text_enc.encode_images(imgs).float().cpu()
-                    txt_vecs = emb.float().cpu()
+                    txt_vecs = text_enc.encode(eval_prompts).float().cpu()
                     txt_vecs = txt_vecs / txt_vecs.norm(dim=-1, keepdim=True).clamp_min(1e-12)
                     sims = (img_vecs * txt_vecs).sum(dim=-1).tolist()
                     siglip_sim = float(sum(sims) / max(len(sims), 1))
@@ -231,9 +241,10 @@ def train_image_gen(
             del backup
         model.train()
 
+    stream_seed = int(seed) + rank + global_step
     stream = batch_iter if batch_iter is not None else stream_captioned_batches(
         dataset_name=dataset, image_key=image_key, text_key=text_key,
-        image_size=image_size, batch_size=batch_size, seed=seed + rank,
+        image_size=image_size, batch_size=batch_size, seed=stream_seed,
     )
     model.train()
     local_steps = 0
@@ -251,20 +262,23 @@ def train_image_gen(
             if stop:
                 break
 
-            rgb_batch, captions = next(stream)
-            with torch.no_grad():
-                x0 = vae.encode(rgb_batch).float()
-                txt_emb = text_enc.encode(captions).to(dev, dtype=torch.float32)
-
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                loss = flow_matching_loss(model, x0, txt_emb)
-            scaler.scale(loss).backward()
+            step_loss = 0.0
+            for _ in range(grad_accum):
+                rgb_batch, captions = next(stream)
+                with torch.no_grad():
+                    x0 = vae.encode(rgb_batch).float()
+                    txt_emb, txt_mask = _encode_conditioning(text_enc, captions, dev)
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    micro_loss = flow_matching_loss(model, x0, txt_emb, text_mask=txt_mask) / float(grad_accum)
+                scaler.scale(micro_loss).backward()
+                step_loss += float(micro_loss.item())
+
             params = list(model.parameters())
             _ddp_avg_grads(params, world_size)
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(params, 1.0)
-            mult = _lr_mult(global_step, warmup, time.monotonic() - start_t, max_seconds)
+            mult = _lr_mult(global_step, warmup, local_steps=local_steps, resumed=resumed)
             for g in opt.param_groups:
                 g["lr"] = lr * mult
             scaler.step(opt)
@@ -272,7 +286,7 @@ def train_image_gen(
 
             global_step += 1
             local_steps += 1
-            running += float(loss.item())
+            running += step_loss
             n_run += 1
             if ema_every > 0 and global_step % ema_every == 0:
                 update_ema()
@@ -317,6 +331,7 @@ def main():
     ap.add_argument("--vae-id", default="madebyollin/sdxl-vae-fp16-fix")
     ap.add_argument("--image-size", type=int, default=256)
     ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--max-seconds", type=int, default=None)
     ap.add_argument("--hidden-size", type=int, default=512)
@@ -333,6 +348,7 @@ def main():
     train_image_gen(
         out_dir=args.out, dataset=args.dataset, image_key=args.image_key, text_key=args.text_key,
         vae_id=args.vae_id, image_size=args.image_size, batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
         steps=args.steps, max_seconds=args.max_seconds, hidden_size=args.hidden_size,
         depth=args.depth, num_heads=args.num_heads, patch_size=args.patch_size,
         lr=args.lr, sample_every=args.sample_every, save_every=args.save_every,

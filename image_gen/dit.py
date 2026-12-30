@@ -192,14 +192,21 @@ class DiT(nn.Module):
         nn.init.zeros_(self.final_proj.weight)
         nn.init.zeros_(self.final_proj.bias)
 
-    def _prepare_text(self, text_emb: torch.Tensor):
+    def _prepare_text(self, text_emb: torch.Tensor, text_mask: torch.Tensor = None):
         # Accept either pooled (B, text_dim) or sequence (B, L, text_dim).
         if text_emb.ndim == 2:
             text_seq = text_emb.unsqueeze(1)
+            mask = None
         else:
             text_seq = text_emb
+            mask = text_mask
         ctx = self.text_proj(text_seq.to(self.text_proj.weight.dtype))
-        pooled = ctx.mean(dim=1)
+        if mask is not None:
+            m = mask.to(dtype=ctx.dtype).unsqueeze(-1)
+            denom = m.sum(dim=1).clamp_min(1.0)
+            pooled = (ctx * m).sum(dim=1) / denom
+        else:
+            pooled = ctx.mean(dim=1)
         return ctx, pooled
 
     def forward(
@@ -217,12 +224,14 @@ class DiT(nn.Module):
         gh, gw = H // p, W // p
 
         tokens = self.x_embed(x_t).flatten(2).transpose(1, 2)  # (B, gh*gw, D)
-        ctx, pooled = self._prepare_text(text_emb)
+        ctx, pooled = self._prepare_text(text_emb, text_mask=text_mask)
         if drop_mask is not None and drop_mask.any():
             null = self.null_text.expand(B, ctx.size(1), -1).to(ctx.dtype)
             d = drop_mask.view(B, 1, 1)
             ctx = torch.where(d, null, ctx)
             pooled = torch.where(drop_mask.view(B, 1), self.null_text[:, 0, :].expand(B, -1).to(pooled.dtype), pooled)
+            if text_mask is not None:
+                text_mask = torch.where(drop_mask.view(B, 1), torch.ones_like(text_mask), text_mask)
 
         cond = self.t_embed(t) + pooled
         rope = build_2d_rope(gh, gw, self.cfg.hidden_size // self.cfg.num_heads, x_t.device)

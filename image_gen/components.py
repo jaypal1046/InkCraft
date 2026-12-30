@@ -55,11 +55,13 @@ class FrozenVAE:
 class FrozenSiglipText:
     """Bounded LRU-cached SigLIP text encoder reusing repo's vectors.Siglip (default dim=1152)."""
 
-    def __init__(self, backend=None, device=None, max_cache: int = 4096):
+    def __init__(self, backend=None, device=None, max_cache: int = 4096, max_token_cache: int = 512):
         self._backend = backend
         self._device = str(device) if device is not None else None
         self._max_cache = int(max_cache)
+        self._max_token_cache = int(max_token_cache)
         self._cache = OrderedDict()
+        self._tok_cache = OrderedDict()
         self._dim = None
 
     def _get(self):
@@ -98,6 +100,71 @@ class FrozenSiglipText:
         self._dim = int(arr.shape[-1])
         return torch.from_numpy(arr)
 
+    def _tok_cache_put(self, key: str, seq_fp16: np.ndarray, mask: np.ndarray):
+        self._tok_cache[key] = (seq_fp16, mask)
+        self._tok_cache.move_to_end(key)
+        while self._max_token_cache > 0 and len(self._tok_cache) > self._max_token_cache:
+            self._tok_cache.popitem(last=False)
+
+    def encode_tokens(self, prompts: list, max_length: int = 64, batch: int = 32):
+        """Return per-token L2-normalized text states (B, L, D) float32 and valid mask (B, L) bool."""
+        keys = [(p or "").strip().lower() for p in prompts]
+        missing = []
+        for k in keys:
+            if k in self._tok_cache:
+                self._tok_cache.move_to_end(k)
+            else:
+                missing.append(k)
+        if missing:
+            unique = list(dict.fromkeys(missing))
+            enc = self._get()
+            if hasattr(enc, "model") and hasattr(enc.model, "text_model") and hasattr(enc, "tokenizer"):
+                tok_fn = enc.tokenizer
+                torch_mod = getattr(enc, "torch", torch)
+                with torch_mod.no_grad():
+                    for k0 in range(0, len(unique), batch):
+                        chunk = unique[k0 : k0 + batch]
+                        toks = tok_fn(
+                            chunk,
+                            padding="max_length",
+                            truncation=True,
+                            max_length=max_length,
+                            return_tensors="pt",
+                        )
+                        ids = toks["input_ids"].to(enc.dev)
+                        attn = toks.get("attention_mask")
+                        if attn is not None:
+                            attn_dev = attn.to(enc.dev)
+                            mask_np = attn.bool().cpu().numpy()
+                        else:
+                            pad_id = getattr(tok_fn, "pad_token_id", None)
+                            if pad_id is not None:
+                                valid = ids != int(pad_id)
+                            else:
+                                valid = torch_mod.ones_like(ids, dtype=torch_mod.bool)
+                            attn_dev = valid.long()
+                            mask_np = valid.cpu().numpy()
+                        # Guarantee at least one valid token per row so softmax never sees all-False.
+                        for r in range(mask_np.shape[0]):
+                            if not mask_np[r].any():
+                                mask_np[r, 0] = True
+                                attn_dev[r, 0] = 1
+                        out = enc.model.text_model(input_ids=ids, attention_mask=attn_dev)
+                        hs = out.last_hidden_state.float()
+                        hs = hs / hs.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                        hs_np = hs.cpu().numpy().astype(np.float16)
+                        for k, seq, m in zip(chunk, hs_np, mask_np):
+                            self._tok_cache_put(k, seq, m)
+            else:
+                vecs = np.asarray(enc.texts(unique), dtype=np.float32)
+                for k, v in zip(unique, vecs):
+                    norm = max(float(np.linalg.norm(v)), 1e-12)
+                    self._tok_cache_put(k, (v / norm)[None, :].astype(np.float16), np.ones(1, dtype=bool))
+        seqs = np.stack([self._tok_cache[k][0] for k in keys], axis=0).astype(np.float32)
+        masks = np.stack([self._tok_cache[k][1] for k in keys], axis=0)
+        self._dim = int(seqs.shape[-1])
+        return torch.from_numpy(seqs), torch.from_numpy(masks)
+
     def encode_images(self, images: list, size: int = 224, batch: int = 16) -> torch.Tensor:
         """Encode list of RGB PIL images to unit-normalized SigLIP vectors."""
         enc = self._get()
@@ -129,7 +196,6 @@ def preprocess_pil(img: Image.Image, size: int = 256) -> torch.Tensor:
 DEFAULT_DATASETS = (
     "jxie/coco_captions",
     "brivangl/midjourney-v6-llava",
-    "reach-vb/pokemon-blip-captions",
 )
 
 

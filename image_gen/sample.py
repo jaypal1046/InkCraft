@@ -41,7 +41,13 @@ def generate_images(
 
     vae = vae if vae is not None else FrozenVAE(model_id=vae_id, device=dev)
     text_enc = text_encoder if text_encoder is not None else FrozenSiglipText(device=dev)
-    emb = text_enc.encode(prompts).to(dev)
+    if hasattr(text_enc, "encode_tokens"):
+        emb, mask = text_enc.encode_tokens(prompts)
+        emb = emb.to(dev)
+        mask = mask.to(dev)
+    else:
+        emb = text_enc.encode(prompts).to(dev)
+        mask = None
     latent_size = image_size // 8
     gen = torch.Generator(device=dev).manual_seed(seed)
 
@@ -53,6 +59,7 @@ def generate_images(
             emb,
             steps=steps,
             guidance=guidance,
+            text_mask=mask,
             method=method,
             generator=gen,
         )

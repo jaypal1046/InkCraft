@@ -27,6 +27,20 @@ def test_dit_2d_rope_resolution_flexible_and_text_modes():
     v32 = model(x32, t, txt_seq, text_mask=mask)
     assert v32.shape == x32.shape
 
+    # Masked padding tokens must not affect pooled conditioning or cross-attention.
+    txt_seq_pert = txt_seq.clone()
+    txt_seq_pert[1, 3:] = torch.randn(2, 32) * 50.0
+    v32_pert = model(x32, t, txt_seq_pert, text_mask=mask)
+    assert torch.allclose(v32, v32_pert, atol=1e-5)
+
+    # Dropped CFG branch must be independent of prompt content and padding mask.
+    drop_all = torch.ones(2, dtype=torch.bool)
+    mask_alt = torch.ones(2, 5, dtype=torch.bool)
+    mask_alt[0, 1:] = False
+    v_drop1 = model(x32, t, txt_seq, text_mask=mask, drop_mask=drop_all)
+    v_drop2 = model(x32, t, txt_seq_pert, text_mask=mask_alt, drop_mask=drop_all)
+    assert torch.allclose(v_drop1, v_drop2, atol=1e-5)
+
 
 def test_flow_matching_loss_and_sampler():
     torch.manual_seed(0)
@@ -73,7 +87,7 @@ def test_components_preprocess_cache_and_grid(tmp_path):
         def rgb_images(self, images):
             return np.ones((len(images), 8), dtype=np.float32)
 
-    enc = FrozenSiglipText(backend=FakeSig(), max_cache=2)
+    enc = FrozenSiglipText(backend=FakeSig(), max_cache=2, max_token_cache=2)
     e1 = enc.encode(["Red Cat", "red cat", "blue dog"])
     e2 = enc.encode(["RED CAT"])
     assert e1.shape == (3, 8) and torch.allclose(e1[0], e1[1]) and torch.allclose(e1[0], e2[0])
@@ -82,6 +96,45 @@ def test_components_preprocess_cache_and_grid(tmp_path):
     assert len(enc._cache) == 2 and "red cat" in enc._cache and "blue dog" not in enc._cache
     img_v = enc.encode_images([raw, raw])
     assert img_v.shape == (2, 8) and torch.allclose(img_v.norm(dim=-1), torch.ones(2))
+
+    # Fallback encode_tokens works cleanly when backend only exposes .texts()
+    toks_fb, mask_fb = enc.encode_tokens(["red cat", "green bird"])
+    assert toks_fb.shape == (2, 1, 8) and mask_fb.shape == (2, 1) and mask_fb.all()
+
+    # Full token-sequence path with fake SigLIP text_model + LRU bound + per-token L2 norm
+    class FakeOut:
+        def __init__(self, hs):
+            self.last_hidden_state = hs
+
+    class FakeTextModel:
+        def __call__(self, input_ids, attention_mask):
+            B, L = input_ids.shape
+            hs = torch.arange(1, B * L * 6 + 1, dtype=torch.float32).view(B, L, 6)
+            return FakeOut(hs)
+
+    class FakeTokBackend:
+        dev = "cpu"
+        torch = torch
+        model = type("M", (), {"text_model": FakeTextModel()})()
+
+        def tokenizer(self, texts, padding, truncation, max_length, return_tensors):
+            B = len(texts)
+            ids = torch.zeros(B, 4, dtype=torch.long)
+            attn = torch.zeros(B, 4, dtype=torch.long)
+            for i, txt in enumerate(texts):
+                n = max(1, min(4, len(txt.split())))
+                ids[i, :n] = 1
+                attn[i, :n] = 1
+            return {"input_ids": ids, "attention_mask": attn}
+
+    tenc = FrozenSiglipText(backend=FakeTokBackend(), max_token_cache=2)
+    tseq, tmask = tenc.encode_tokens(["a red cat", "dog"], max_length=4)
+    assert tseq.shape == (2, 4, 6) and tmask.shape == (2, 4)
+    assert tmask[0].tolist() == [True, True, True, False]
+    assert tmask[1].tolist() == [True, False, False, False]
+    assert torch.allclose(tseq.norm(dim=-1), torch.ones(2, 4), atol=1e-4)
+    tenc.encode_tokens(["blue sky"])
+    assert len(tenc._tok_cache) == 2
 
     out_png = tmp_path / "grid.png"
     save_image_grid([raw, raw, raw], ["a", "b", "c"], str(out_png), cols=2)
@@ -138,9 +191,9 @@ def test_train_image_gen_smoke_and_resume(tmp_path):
     state = torch.load(ckpt, map_location="cpu", weights_only=False)
     assert state["step"] == 4 and state["ema_updates"] == 2
 
-    # Resume for 2 more steps and verify global_step advances cleanly to 6.
+    # Resume for 2 more steps with grad_accum=2 and verify global_step advances cleanly to 6.
     ckpt2 = train_image_gen(
-        out_dir=str(out_dir), image_size=64, batch_size=2, steps=2,
+        out_dir=str(out_dir), image_size=64, batch_size=2, grad_accum=2, steps=2,
         hidden_size=64, depth=2, num_heads=4, patch_size=2,
         ema_every=2, sample_every=2, save_every=2, sample_steps=2, print_every=1,
         vae=FakeVAE(), text_encoder=FakeTxt(), batch_iter=fake_stream(),
@@ -150,8 +203,23 @@ def test_train_image_gen_smoke_and_resume(tmp_path):
     assert state2["step"] == 6 and state2["ema_updates"] == 3
 
 
+def test_lr_schedule_has_no_session_sawtooth():
+    from image_gen.train import _lr_mult
+
+    # Fresh run smoothly warms up and decays monotonically (no end-of-session plunge).
+    vals = [_lr_mult(s, warmup=200, local_steps=s, resumed=False) for s in (0, 199, 20000, 60000, 100000)]
+    assert vals[0] < vals[1] and vals[1] > vals[2] > vals[3] > vals[4]
+
+    # Resume gently ramps from 0.1x up to the global curve without exceeding it.
+    g_at_100k = _lr_mult(100000, warmup=200, local_steps=1000, resumed=True)
+    r0 = _lr_mult(100000, warmup=200, local_steps=0, resumed=True)
+    r50 = _lr_mult(100000, warmup=200, local_steps=50, resumed=True)
+    assert 0.0 < r0 < r50 and abs(r50 - g_at_100k) < 1e-6
+
+
 def test_default_multi_source_dataset_parsing():
-    assert len(DEFAULT_DATASETS) == 3
+    assert len(DEFAULT_DATASETS) == 2
+    assert "reach-vb/pokemon-blip-captions" not in DEFAULT_DATASETS
     assert parse_dataset_list(",".join(DEFAULT_DATASETS)) == list(DEFAULT_DATASETS)
     assert parse_dataset_list("  a/one , b/two , ") == ["a/one", "b/two"]
 

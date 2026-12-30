@@ -114,7 +114,7 @@ def publish_checkpoint(work, kernel, dataset, dataset_exists, allow_rescue=False
     raise RuntimeError("Checkpoint dataset did not expose the uploaded run marker in time")
 
 
-DEFAULT_DATASETS = "jxie/coco_captions,brivangl/midjourney-v6-llava,reach-vb/pokemon-blip-captions"
+DEFAULT_DATASETS = "jxie/coco_captions,brivangl/midjourney-v6-llava"
 
 
 def build_kernel(folder, kernel, title, dataset, smoke, max_seconds=None, timeout=None,
@@ -159,7 +159,7 @@ if {smoke!r}:
                  "--batch-size", "4", "--sample-every", "20", "--save-every", "20", "--print-every", "5"])
 else:
     args.extend(["--image-size", {str(int(image_size))!r}, "--hidden-size", "512", "--depth", "12", "--num-heads", "8",
-                 "--batch-size", "8", "--sample-every", "500", "--save-every", "250", "--print-every", "25"])
+                 "--batch-size", "8", "--grad-accum", "4", "--sample-every", "125", "--save-every", "60", "--print-every", "10"])
 with tempfile.TemporaryDirectory() as directory:
     with zipfile.ZipFile(io.BytesIO(base64.b64decode({payload!r}))) as archive:
         archive.extractall(directory)
