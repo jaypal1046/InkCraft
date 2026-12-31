@@ -61,13 +61,22 @@ Paste into a single Colab cell (with T4 GPU enabled and `KAGGLE_API_TOKEN` in Co
 ```python
 import os
 from google.colab import userdata
-for k in ("KAGGLE_API_TOKEN", "GITHUB_TOKEN", "HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+
+for k in ("KAGGLE_API_TOKEN", "HF_TOKEN", "GITHUB_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
     try:
         v = userdata.get(k)
-        if v: os.environ[k] = v
+        if v:
+            os.environ[k] = v
     except Exception:
         pass
-os.environ["IG_MAX_SECONDS"] = "12600"   # 3.5 hr (or "300" for a 5-min test)
-os.environ["IG_SYNC_DATASET"] = "1"      # set "0" to test without touching Kaggle
-!curl -fsSL https://raw.githubusercontent.com/jaypal1046/InkCraft/main/tools/run_colab_day_training.sh -o /tmp/run_colab.sh && bash /tmp/run_colab.sh
+
+os.environ["IG_MAX_SECONDS"] = "3600"      # 1 hr per batch (auto-syncs to Kaggle after EACH hour!)
+os.environ["IG_SYNC_DATASET"] = "1"        # set "0" for test-only without touching Kaggle
+os.environ["IG_ALLOW_V2_FRESH"] = "1"      # batch 1 only when replacing old v1 Kaggle checkpoint
+os.environ["IG_INSPECT_ONLY"] = "0"
+
+for batch in range(1, 4):                  # change 4 -> 2 for 1 hr, 3 for 2 hr, 5 for 4 hr
+    print(f"\n================ INKCRAFT IMAGEGEN V2 — BATCH {batch}/3 (1 hr) ================\n")
+    !curl -fsSL https://raw.githubusercontent.com/jaypal1046/InkCraft/main/tools/run_colab_day_training.sh -o /tmp/run_colab.sh && bash /tmp/run_colab.sh
+    os.environ["IG_ALLOW_V2_FRESH"] = "0"  # always normal resume for batches 2+
 ```
