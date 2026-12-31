@@ -263,6 +263,9 @@ class DiT(nn.Module):
             pooled = torch.where(drop_mask.view(B, 1), self.null_text[:, 0, :].expand(B, -1).to(pooled.dtype), pooled)
             if text_mask is not None:
                 text_mask = torch.where(drop_mask.view(B, 1), torch.ones_like(text_mask), text_mask)
+        else:
+            # Keep null_text in the autograd graph so native DDP never sees an unused parameter.
+            ctx = ctx + (0.0 * self.null_text.to(ctx.dtype))
 
         cond = self.t_embed(t) + pooled
         rope = build_2d_rope(gh, gw, self.cfg.hidden_size // self.cfg.num_heads, x_t.device)

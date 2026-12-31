@@ -64,6 +64,14 @@ def test_flow_matching_loss_and_sampler():
     assert model.text_proj.weight.grad is not None and model.text_proj.weight.grad.abs().sum() > 0
     assert model.final_proj.weight.grad is not None
 
+    # Native DDP safety: every parameter (including null_text at index 0) must receive a grad
+    # even when label_drop=0.0 (all-False drop_mask).
+    opt.zero_grad()
+    loss_nodrop = flow_matching_loss(model, x0, txt, label_drop=0.0)
+    loss_nodrop.backward()
+    unused = [i for i, p in enumerate(model.parameters()) if p.grad is None]
+    assert unused == [], f"Unused parameters without grad: {unused}"
+
     gen = torch.Generator().manual_seed(7)
     s_heun = sample_flow(model, (2, 4, 8, 8), txt, steps=4, guidance=3.0, method="heun", generator=gen)
     s_euler = sample_flow(model, (2, 4, 8, 8), txt, steps=4, guidance=1.0, method="euler", generator=gen)
