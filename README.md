@@ -53,3 +53,21 @@ python image_gen/sample.py --ckpt out/image_gen/ckpt_latest.pt --prompts "a snow
 ```
 
 Automated training runs via GitHub Actions (`.github/workflows/image-gen-training.yml`) daily at `01:17 IST` (`3h 50m` train / `4h 05m` timeout on `GPU T4 x2`), checkpointing to the private Kaggle dataset `inkcraft-image-gen-checkpoints`.
+
+### Daytime Google Colab Runner
+
+Paste into a single Colab cell (with T4 GPU enabled and `KAGGLE_API_TOKEN` in Colab Secrets):
+
+```python
+import os
+from google.colab import userdata
+for k in ("KAGGLE_API_TOKEN", "GITHUB_TOKEN", "HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+    try:
+        v = userdata.get(k)
+        if v: os.environ[k] = v
+    except Exception:
+        pass
+os.environ["IG_MAX_SECONDS"] = "12600"   # 3.5 hr (or "300" for a 5-min test)
+os.environ["IG_SYNC_DATASET"] = "1"      # set "0" to test without touching Kaggle
+!curl -fsSL https://raw.githubusercontent.com/jaypal1046/InkCraft/main/tools/run_colab_day_training.sh -o /tmp/run_colab.sh && bash /tmp/run_colab.sh
+```
