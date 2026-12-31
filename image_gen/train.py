@@ -20,6 +20,7 @@ if ROOT not in sys.path:
 from image_gen.components import (
     DEFAULT_DATASETS,
     DEFAULT_TEXT_ENCODER,
+    EVAL_SIGLIP_MODEL,
     FrozenSiglipText,
     FrozenVAE,
     PrefetchIterator,
@@ -254,10 +255,10 @@ def train_image_gen(
             is_best = False
             if eval_scorer is None and not eval_scorer_failed:
                 try:
-                    eval_scorer = FrozenSiglipText(device=dev)
+                    eval_scorer = FrozenSiglipText(model_id=EVAL_SIGLIP_MODEL, device=dev)
                 except Exception as exc:
                     eval_scorer_failed = True
-                    print(f"  [warn] SigLIP2 eval scorer unavailable ({exc}); continuing without eval score.", flush=True)
+                    print(f"  [warn] SigLIP eval scorer unavailable ({exc}); continuing without eval score.", flush=True)
             if eval_scorer is not None and hasattr(eval_scorer, "encode_images"):
                 try:
                     img_vecs = eval_scorer.encode_images(imgs).float().cpu()

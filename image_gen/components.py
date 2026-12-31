@@ -25,9 +25,12 @@ class FrozenVAE:
     def _load(self):
         if self._vae is None:
             from diffusers import AutoencoderKL
-            self._vae = AutoencoderKL.from_pretrained(self.model_id, torch_dtype=self.dtype).to(self.device).eval()
+            self._vae = AutoencoderKL.from_pretrained(
+                self.model_id, torch_dtype=self.dtype, low_cpu_mem_usage=True,
+            ).to(self.device).eval()
             for p in self._vae.parameters():
                 p.requires_grad_(False)
+            gc.collect()
         return self._vae
 
     @property
@@ -57,11 +60,12 @@ class FrozenVAE:
 
 
 SIGLIP_MODEL = "google/siglip2-so400m-patch14-224"
+EVAL_SIGLIP_MODEL = "google/siglip-base-patch16-224"
 SIGLIP_TOKENS = 64
 
 
 class _SiglipBackend:
-    """Minimal lazy HuggingFace SigLIP2 wrapper (replaces legacy vectors.Siglip)."""
+    """Minimal lazy HuggingFace SigLIP/SigLIP2 wrapper."""
 
     def __init__(self, name: str = SIGLIP_MODEL, device=None):
         from transformers import AutoModel, AutoTokenizer
@@ -69,8 +73,9 @@ class _SiglipBackend:
         self.torch = torch
         self.dev = device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
         dtype = torch.float32 if str(self.dev) == "cpu" else torch.float16
-        self.model = AutoModel.from_pretrained(name, dtype=dtype).to(self.dev).eval()
+        self.model = AutoModel.from_pretrained(name, dtype=dtype, low_cpu_mem_usage=True).to(self.dev).eval()
         self.tokenizer = AutoTokenizer.from_pretrained(name)
+        gc.collect()
 
     def unit(self, out):
         t = (out if torch.is_tensor(out) else out.pooler_output).float()
@@ -115,9 +120,12 @@ class FrozenT5Text:
             from transformers import AutoTokenizer, T5EncoderModel
 
             tok = AutoTokenizer.from_pretrained(self.model_id)
-            model = T5EncoderModel.from_pretrained(self.model_id, dtype=torch.float32).to(self._device).eval()
+            model = T5EncoderModel.from_pretrained(
+                self.model_id, dtype=torch.float32, low_cpu_mem_usage=True,
+            ).to(self._device).eval()
             for p in model.parameters():
                 p.requires_grad_(False)
+            gc.collect()
             self._backend = (tok, model)
         return self._backend
 
@@ -189,17 +197,18 @@ class FrozenT5Text:
 
 
 def make_text_encoder(model_id: str = DEFAULT_TEXT_ENCODER, device=None):
-    """Build either a T5 encoder (default flan-t5-large) or SigLIP2 text encoder."""
+    """Build either a T5 encoder (default flan-t5-large) or SigLIP/SigLIP2 text encoder."""
     mid = str(model_id or DEFAULT_TEXT_ENCODER).strip()
     if "siglip" in mid.lower():
-        return FrozenSiglipText(device=device)
+        return FrozenSiglipText(model_id=mid, device=device)
     return FrozenT5Text(model_id=mid, device=device)
 
 
 class FrozenSiglipText:
-    """Bounded LRU-cached SigLIP2 text/image encoder (default dim=1152)."""
+    """Bounded LRU-cached SigLIP/SigLIP2 text/image encoder."""
 
-    def __init__(self, backend=None, device=None, max_cache: int = 4096, max_token_cache: int = 512):
+    def __init__(self, model_id: str = SIGLIP_MODEL, backend=None, device=None, max_cache: int = 4096, max_token_cache: int = 512):
+        self.model_id = str(model_id)
         self._backend = backend
         self._device = str(device) if device is not None else None
         self._max_cache = int(max_cache)
@@ -210,7 +219,7 @@ class FrozenSiglipText:
 
     def _get(self):
         if self._backend is None:
-            self._backend = _SiglipBackend(device=self._device)
+            self._backend = _SiglipBackend(name=self.model_id, device=self._device)
         return self._backend
 
     @property
