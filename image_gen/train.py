@@ -326,7 +326,7 @@ def train_image_gen(
                 for _ in range(4):
                     rgb_batch, captions = next(stream)
                     with torch.no_grad():
-                        cand_x0 = vae.encode(rgb_batch).float()
+                        cand_x0 = vae.encode(rgb_batch).to(dev, dtype=torch.float32)
                         cand_emb, cand_mask = _encode_conditioning(text_enc, captions, dev)
                     if torch.isfinite(cand_x0).all() and torch.isfinite(cand_emb).all():
                         x0, txt_emb, txt_mask = cand_x0, cand_emb, cand_mask
