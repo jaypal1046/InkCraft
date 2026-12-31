@@ -454,29 +454,48 @@ def stream_captioned_batches(
     text_key: str = "caption",
     image_size: int = 256,
     batch_size: int = 16,
-    shuffle_buffer: int = 100,
+    shuffle_buffer: int = 16,
     seed: int = 0,
     random_crop: bool = True,
+    samples_per_source: int = 64,
 ):
-    """Stream balanced round-robin (RGB tensor [-1,1], caption str) batches across 1+ HuggingFace datasets."""
+    """Stream balanced (RGB tensor [-1,1], caption str) batches across 1+ HuggingFace datasets.
+
+    Keeps only one dataset stream open at a time (rotating every `samples_per_source` images)
+    with a small shuffle buffer so Colab free tier (12.7 GB RAM) and 2-rank Kaggle DDP stay lean.
+    """
     names = parse_dataset_list(dataset_name) or list(DEFAULT_DATASETS)
-    iters = [
-        _iter_source(name, split, image_key, text_key, image_size, shuffle_buffer, seed + idx * 101, random_crop=random_crop)
-        for idx, name in enumerate(names)
-    ]
+    chunk_size = max(batch_size, int(samples_per_source))
     imgs, caps = [], []
-    turn = 0
+    round_idx = 0
     while True:
-        item = next(iters[turn % len(iters)])
-        turn += 1
-        if item is None:
-            continue
-        img_t, cap = item
-        imgs.append(img_t)
-        caps.append(cap)
-        if len(imgs) == batch_size:
-            yield torch.stack(imgs, dim=0), caps
-            imgs, caps = [], []
+        name = names[round_idx % len(names)]
+        src_seed = int(seed) + round_idx * 101
+        round_idx += 1
+        src = _iter_source(
+            name, split, image_key, text_key, image_size,
+            shuffle_buffer, src_seed, random_crop=random_crop,
+        )
+        got = 0
+        try:
+            while got < chunk_size:
+                item = next(src)
+                if item is None:
+                    break
+                img_t, cap = item
+                imgs.append(img_t)
+                caps.append(cap)
+                got += 1
+                if len(imgs) == batch_size:
+                    yield torch.stack(imgs, dim=0), caps
+                    imgs, caps = [], []
+        finally:
+            try:
+                src.close()
+            except Exception:
+                pass
+            del src
+            _release_stream_memory()
 
 
 class PrefetchIterator:
