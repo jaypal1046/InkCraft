@@ -241,11 +241,13 @@ def train_image_gen(
             raw_model.load_state_dict({k: v.to(dev) for k, v in ema_state.items()})
         try:
             eval_emb, eval_mask = _encode_conditioning(text_enc, eval_prompts, dev)
+            # Softer CFG while undertrained avoids harsh color clipping in early previews.
+            eval_guidance = min(float(guidance), 3.0) if step_num < 10_000 else float(guidance)
             gen = torch.Generator(device=dev).manual_seed(42)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 lat = sample_flow(
                     raw_model, (len(eval_prompts), latent_ch, latent_size, latent_size),
-                    eval_emb, steps=sample_steps, guidance=guidance,
+                    eval_emb, steps=sample_steps, guidance=eval_guidance,
                     text_mask=eval_mask, t_shift=t_shift, generator=gen,
                 )
             imgs = vae.decode(lat)

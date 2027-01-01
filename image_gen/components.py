@@ -466,7 +466,7 @@ def stream_captioned_batches(
     shuffle_buffer: int = 16,
     seed: int = 0,
     random_crop: bool = True,
-    samples_per_source: int = 64,
+    samples_per_source: int = 2048,
 ):
     """Stream balanced (RGB tensor [-1,1], caption str) batches across 1+ HuggingFace datasets.
 
